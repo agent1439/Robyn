@@ -35,8 +35,13 @@ CERTFILE="$TMP_DIR/server.crt"
 KEYFILE="$TMP_DIR/server.key"
 SERVER_LOG="$TMP_DIR/server.log"
 SERVER_PID=""
+SERVER_READY=false
 
 cleanup() {
+    if [[ "$SERVER_READY" != true && -f "$SERVER_LOG" ]]; then
+        echo "Robyn startup log:" >&2
+        tail -n 80 "$SERVER_LOG" >&2 || true
+    fi
     if [[ -n "$SERVER_PID" ]] && kill -0 "$SERVER_PID" 2>/dev/null; then
         kill "$SERVER_PID" 2>/dev/null || true
         wait "$SERVER_PID" 2>/dev/null || true
@@ -95,6 +100,7 @@ while time.monotonic() < deadline:
 print(f"Robyn did not become ready: {last_error}", file=sys.stderr)
 raise SystemExit(1)
 PY
+SERVER_READY=true
 
 run_pair() {
     local route="$1"
