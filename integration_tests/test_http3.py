@@ -339,6 +339,7 @@ async def _exercise_http3(port: int):
                     content_type=b"multipart/form-data; boundary=RobynBoundary",
                 ),
                 client.request(port, "/stream"),
+                client.request(port, "/const"),
             ]
             if group is not None:
                 # Two independent HTTP/3 request streams on this one QUIC
@@ -351,7 +352,7 @@ async def _exercise_http3(port: int):
                 )
             requests.append(client.exercise_webtransport(port, "/transport"))
             results = await asyncio.gather(*requests)
-            return results[:6], results[6:-1], results[-1]
+            return results[:7], results[7:-1], results[-1]
 
     # Two independent QUIC connections exercise connection distribution.
     # The first also carries two concurrent CPU-bound synchronous requests,
@@ -366,9 +367,10 @@ async def _exercise_http3(port: int):
         sync_status, sync_body = base_responses[0]
         async_status, async_body = base_responses[1]
         echo_status, echo_body = base_responses[2]
-        multipart_status, multipart_response = base_responses[3]
-        oversized_status, oversized_body = base_responses[4]
+        oversized_status, oversized_body = base_responses[3]
+        multipart_status, multipart_response = base_responses[4]
         stream_status, stream_body = base_responses[5]
+        const_status, const_body = base_responses[6]
 
         assert sync_status == 200
         assert json.loads(sync_body) == {"protocol": "HTTP/3", "kind": "sync"}
@@ -388,6 +390,8 @@ async def _exercise_http3(port: int):
         assert oversized_body == b""
         assert stream_status == 200
         assert stream_body == b"robyn-http3-stream"
+        assert const_status == 200
+        assert const_body == b"robyn-http3-constant"
 
         if expected_group is None:
             assert parallel_responses == []

@@ -18,6 +18,11 @@ def sync_route():
     return {"protocol": "HTTP/3", "kind": "sync"}
 
 
+@app.get("/const", const=True)
+def const_route():
+    return "robyn-http3-constant"
+
+
 @app.get("/async")
 async def async_route():
     return {"protocol": "HTTP/3", "kind": "async"}
