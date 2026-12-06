@@ -5,9 +5,9 @@
 //! dispatcher used by the Actix HTTP/1.1 + HTTP/2 frontend.
 
 use std::{
+    collections::HashMap,
     fs::File,
     io::BufReader,
-    collections::HashMap,
     net::{IpAddr, SocketAddr, ToSocketAddrs},
     sync::Arc,
     thread,
@@ -1133,11 +1133,11 @@ fn parse_multipart_form(
     else {
         return Ok(None);
     };
-    if !content_type
-        .split(';')
-        .next()
-        .is_some_and(|media_type| media_type.trim().eq_ignore_ascii_case("multipart/form-data"))
-    {
+    if !content_type.split(';').next().is_some_and(|media_type| {
+        media_type
+            .trim()
+            .eq_ignore_ascii_case("multipart/form-data")
+    }) {
         return Ok(None);
     }
 
@@ -1183,7 +1183,9 @@ fn parse_multipart_form(
         let header_end = find_bytes(raw_body, b"\r\n\r\n", position)
             .ok_or_else(|| anyhow!("multipart part has an unterminated header block"))?;
         if header_end - position > MAX_MULTIPART_PART_HEADERS {
-            return Err(anyhow!("multipart part headers exceed the configured limit"));
+            return Err(anyhow!(
+                "multipart part headers exceed the configured limit"
+            ));
         }
         let header_block = &raw_body[position..header_end];
         let mut field_name = String::new();
@@ -1206,13 +1208,9 @@ fn parse_multipart_form(
         }
 
         let data_start = header_end + 4;
-        let (next_boundary, _) = find_valid_multipart_delimiter(
-            raw_body,
-            &separator,
-            data_start,
-            true,
-        )
-        .ok_or_else(|| anyhow!("multipart body is missing its closing boundary"))?;
+        let (next_boundary, _) =
+            find_valid_multipart_delimiter(raw_body, &separator, data_start, true)
+                .ok_or_else(|| anyhow!("multipart body is missing its closing boundary"))?;
         let data = &raw_body[data_start..next_boundary];
         form_body.extend_from_slice(data);
         if let Some(file_name) = file_name {
@@ -1250,9 +1248,7 @@ fn find_valid_multipart_delimiter(
     let mut search_from = from;
     loop {
         let index = find_bytes(body, delimiter, search_from)?;
-        if !delimiter_includes_crlf
-            && index > 0
-            && body.get(index - 2..index) != Some(&b"\r\n"[..])
+        if !delimiter_includes_crlf && index > 0 && body.get(index - 2..index) != Some(&b"\r\n"[..])
         {
             search_from = index.saturating_add(1);
             continue;
@@ -1517,7 +1513,9 @@ mod tests {
         let mut headers = http::HeaderMap::new();
         headers.insert(
             http::header::CONTENT_TYPE,
-            "multipart/form-data; boundary=RobynBoundary".parse().unwrap(),
+            "multipart/form-data; boundary=RobynBoundary"
+                .parse()
+                .unwrap(),
         );
         let body = concat!(
             "--RobynBoundary\r\n",
@@ -1533,8 +1531,9 @@ mod tests {
             "--RobynBoundary--\r\n"
         );
 
-        let (body, form_data, files) =
-            parse_multipart_form(&headers, body.as_bytes()).unwrap().unwrap();
+        let (body, form_data, files) = parse_multipart_form(&headers, body.as_bytes())
+            .unwrap()
+            .unwrap();
 
         assert_eq!(form_data.get("username").map(String::as_str), Some("robyn"));
         assert_eq!(
@@ -1555,7 +1554,10 @@ mod tests {
         );
         assert!(parse_multipart_form(&headers, b"not multipart").is_err());
 
-        headers.insert(http::header::CONTENT_TYPE, "application/json".parse().unwrap());
+        headers.insert(
+            http::header::CONTENT_TYPE,
+            "application/json".parse().unwrap(),
+        );
         assert!(parse_multipart_form(&headers, b"{}").unwrap().is_none());
     }
 
