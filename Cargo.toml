@@ -49,6 +49,8 @@ quinn = { version = "=0.11.12", default-features = false, features = ["runtime-t
 # Keep the QUIC protocol engine on security-fixed 0.11.19 while retaining the
 # latest published quinn 0.11 API version compatible with the h3-quinn adapter.
 quinn-proto = { version = "=0.11.19", default-features = false }
+# Fixes truncated-UDP-datagram receive-loop behavior on affected platforms.
+quinn-udp = { version = "=0.5.16", default-features = false }
 rustls = { version = "0.23", default-features = false, features = ["std", "ring"] }
 rustls-pemfile = "2"
 
