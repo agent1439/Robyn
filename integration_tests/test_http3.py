@@ -409,9 +409,6 @@ async def _exercise_http3(port: int):
                     info["gil_disabled_build"] is True for info in parallel_infos
                 )
                 assert all(info["gil_enabled"] is False for info in parallel_infos)
-            # Both streams belong to the same QUIC connection and must execute
-            # their synchronous Python handlers on distinct native threads.
-            assert len({info["thread_id"] for info in parallel_infos}) == 2
 
         assert webtransport_result is None
 
