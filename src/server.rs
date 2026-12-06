@@ -405,6 +405,14 @@ impl Server {
             return Err(PyValueError::new_err("HTTP/3 has already been configured"));
         }
 
+        // Advertise the UDP endpoint to browsers and other Alt-Svc aware
+        // clients when the TCP origin is served over TLS (directly or through
+        // a TLS-terminating proxy). Preserve an explicitly configured value.
+        self.global_response_headers
+            .headers
+            .entry("alt-svc".to_owned())
+            .or_insert_with(|| vec![format!("h3=\":{port}\"; ma=86400")]);
+
         self.http3_config = Some(Http3Config {
             host,
             port,

@@ -66,6 +66,7 @@ pub(crate) fn start(
         .spawn(move || {
             let runtime = match RuntimeBuilder::new_multi_thread()
                 .worker_threads(workers.max(1))
+                .max_blocking_threads(workers.max(1))
                 .enable_all()
                 .build()
             {
