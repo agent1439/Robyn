@@ -45,7 +45,7 @@ http = "1"
 h3 = { package = "trev-h3", version = "=0.3.2" }
 h3-quinn = { package = "trev-h3-quinn", version = "=0.3.2", features = ["datagram"] }
 h3-webtransport = { package = "trev-h3-webtransport", version = "=0.3.2" }
-quinn = { version = "0.11.17", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
+quinn = { version = "=0.11.12", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
 rustls = { version = "0.23", default-features = false, features = ["std", "ring"] }
 rustls-pemfile = "2"
 
