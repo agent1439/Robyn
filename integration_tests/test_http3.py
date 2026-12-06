@@ -438,6 +438,10 @@ def test_native_http3_handles_multiplexed_requests_and_streaming():
 
         env = os.environ.copy()
         env["ROBYN_HTTP3_TEST_PORT"] = str(port)
+        # Keep inherited CI/test-shell defaults from overriding the explicit
+        # loopback bind below. Robyn intentionally gives ROBYN_HOST precedence.
+        env["ROBYN_HOST"] = "127.0.0.1"
+        env["ROBYN_PORT"] = str(port)
         env["ROBYN_MAX_PAYLOAD_SIZE"] = "2048"
         env["ROBYN_HTTP3_TEST_CERT"] = str(certfile)
         env["ROBYN_HTTP3_TEST_KEY"] = str(keyfile)

@@ -37,7 +37,7 @@ async def async_route():
 def parallel_sync_route(request):
     # The aioquic client opens two request streams on one QUIC connection.
     # Both synchronous Python handlers must reach this barrier simultaneously.
-    group = request.query_params.get("group")
+    group = request.query_params.get("group", None)
     barrier = parallel_handler_barriers.get(group)
     if barrier is None:
         return {"error": "unknown concurrency group"}
@@ -56,7 +56,7 @@ def parallel_sync_route(request):
 def echo_route(request):
     return {
         "body": request.body,
-        "query": request.query_params.get("value"),
+        "query": request.query_params.get("value", None),
     }
 
 
