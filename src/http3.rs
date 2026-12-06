@@ -1067,7 +1067,10 @@ fn response_to_http3(status: u16, headers: &Headers, cookies: &Cookies) -> http:
     // response API exposes a single final response, so map such statuses to a
     // server error rather than emitting an incomplete exchange.
     let status = match http::StatusCode::from_u16(status) {
-        Ok(status) if !(100..200).contains(&status.as_u16()) => status,
+        // HTTP's defined status-code range is 200-599 for a final response.
+        // The http crate permits 600-999 as syntactically three-digit values,
+        // but those are not valid HTTP response status codes.
+        Ok(status) if (200..=599).contains(&status.as_u16()) => status,
         _ => http::StatusCode::INTERNAL_SERVER_ERROR,
     };
     let mut builder = http::Response::builder().status(status);
