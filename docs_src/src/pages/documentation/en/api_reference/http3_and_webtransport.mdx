@@ -7,7 +7,7 @@ Robyn can serve HTTP/3 directly over QUIC on a UDP listener, alongside its exist
 
 ## Enable the HTTP/3 listener
 
-The default UDP port is the same numeric port as the TCP listener. TCP and UDP can bind the same port number. Configure `http3_port` when you need a separate UDP port, and allow inbound UDP traffic through the host firewall.
+The default UDP port is the same numeric port as the TCP listener. TCP and UDP can bind the same port number. Configure `http3_port` when you need a separate UDP port, and allow inbound UDP traffic through the host firewall. Set the TCP worker count on the command line (for example, `python app.py --workers 2`); `workers` is not an `app.start()` keyword. The optional `http3_workers` keyword tunes the QUIC worker count independently.
 
 ```python
 from robyn import Robyn
@@ -18,10 +18,10 @@ app = Robyn(__file__)
 async def health():
     return {"ok": True}
 
+# Launch this file with: python app.py --workers 2
 app.start(
     host="0.0.0.0",
     port=8443,
-    workers=2,
     http3=True,
     certfile="./certs/fullchain.pem",
     keyfile="./certs/privkey.pem",
