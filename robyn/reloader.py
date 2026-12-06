@@ -6,9 +6,6 @@ import sys
 import time
 from typing import List
 
-from watchdog.events import FileSystemEventHandler
-from watchdog.observers import Observer
-
 from robyn.logger import Colors, logger
 
 
@@ -79,6 +76,10 @@ def clean_rust_binaries(rust_binaries: list[str]) -> None:
 
 
 def setup_reloader(directory_path: str, file_path: str) -> None:
+    # Watchdog is only needed in development mode. Import the platform observer
+    # lazily so normal server startup does not load optional native watcher code.
+    from watchdog.observers import Observer
+
     event_handler = EventHandler(file_path, directory_path)
 
     # sets the IS_RELOADER_RUNNING environment variable to True
@@ -112,7 +113,13 @@ def setup_reloader(directory_path: str, file_path: str) -> None:
         event_handler.process.wait()
 
 
-class EventHandler(FileSystemEventHandler):
+class EventHandler:
+    """Small watcher adapter; Watchdog's platform observer is loaded on demand."""
+
+    def dispatch(self, event) -> None:
+        if getattr(event, "event_type", None) == "modified":
+            self.on_modified(event)
+
     def __init__(self, file_path: str, directory_path: str) -> None:
         self.file_path = file_path
         self.directory_path = directory_path

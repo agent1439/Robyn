@@ -9,9 +9,9 @@ no pydantic imports at module scope.
 """
 
 import inspect
+import json
+from threading import Lock
 from typing import Any, Optional, Tuple
-
-import orjson
 
 __all__ = [
     "is_pydantic_available",
@@ -29,22 +29,30 @@ __all__ = [
 _BaseModel = None
 _ValidationError = None
 _pydantic_checked = False
+_pydantic_lock = Lock()
 
 
 def _ensure_pydantic():
-    """Lazy-load pydantic classes. Called at most once."""
+    """Lazy-load Pydantic once, safely under free-threaded Python."""
     global _BaseModel, _ValidationError, _pydantic_checked
     if _pydantic_checked:
         return
-    _pydantic_checked = True
-    try:
-        from pydantic import BaseModel, ValidationError
 
-        _BaseModel = BaseModel
-        _ValidationError = ValidationError
-    except ImportError:
-        _BaseModel = None
-        _ValidationError = None
+    with _pydantic_lock:
+        if _pydantic_checked:
+            return
+
+        try:
+            from pydantic import BaseModel, ValidationError
+        except ImportError:
+            _BaseModel = None
+            _ValidationError = None
+        else:
+            _BaseModel = BaseModel
+            _ValidationError = ValidationError
+        finally:
+            # Publish the initialized state only after both globals are ready.
+            _pydantic_checked = True
 
 
 def is_pydantic_available() -> bool:
@@ -172,7 +180,7 @@ def serialize_pydantic_response(res) -> Optional[str]:
     if isinstance(res, _BaseModel):
         return res.model_dump_json()
     if isinstance(res, list) and res and isinstance(res[0], _BaseModel):
-        return orjson.dumps([item.model_dump(mode="python") for item in res]).decode("utf-8")
+        return json.dumps([item.model_dump(mode="json") for item in res], ensure_ascii=False, separators=(",", ":"))
     return None
 
 

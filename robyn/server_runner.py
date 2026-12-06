@@ -6,6 +6,7 @@ contains no process creation or inter-process socket distribution.
 
 import asyncio
 import sys
+import sysconfig
 import webbrowser
 
 from robyn.events import Events
@@ -17,19 +18,22 @@ from robyn.types import Directory
 
 def initialize_event_loop():
     """Create the asyncio loop used by Python handlers."""
-    if sys.platform.startswith("win32") or sys.platform.startswith("linux-cross"):
-        loop = asyncio.new_event_loop()
-        asyncio.set_event_loop(loop)
-        return loop
+    # Do not import third-party event-loop extensions in a free-threaded
+    # interpreter unless they explicitly advertise free-threading support.
+    # CPython exposes Py_GIL_DISABLED for this build configuration.
+    is_free_threaded = sysconfig.get_config_var("Py_GIL_DISABLED") == 1
 
-    # uvloop is optional at runtime and is used only on supported CPython builds.
-    try:
-        import uvloop
-    except ImportError:
+    if is_free_threaded or sys.platform.startswith(("win32", "linux-cross")):
         loop = asyncio.new_event_loop()
     else:
-        uvloop.install()
-        loop = uvloop.new_event_loop()
+        # uvloop is an optional speed-up for conventional GIL-enabled CPython.
+        try:
+            import uvloop
+        except ImportError:
+            loop = asyncio.new_event_loop()
+        else:
+            uvloop.install()
+            loop = uvloop.new_event_loop()
 
     asyncio.set_event_loop(loop)
     return loop
