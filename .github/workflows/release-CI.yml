@@ -221,11 +221,28 @@ jobs:
           name: wheels-${{ github.job }}-${{ matrix.target }}-${{ matrix.python-version }}
           path: dist
 
+  free-threaded-linux:
+    name: CPython 3.15t manylinux wheel (x86_64)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build free-threaded wheel
+        uses: PyO3/maturin-action@v1
+        with:
+          target: x86_64
+          manylinux: manylinux_2_28
+          args: --zig -i python3.15t --release --out dist
+      - name: Upload free-threaded wheel
+        uses: actions/upload-artifact@v4
+        with:
+          name: wheels-free-threaded-linux-x86_64
+          path: dist
+
   merge:
     name: Building Single Artifact
     runs-on: ubuntu-24.04
-    needs: [macos, windows, windows-arm64, manylinux, musllinux]
-    if: always() && needs.macos.result == 'success' && needs.windows.result == 'success' && needs.windows-arm64.result == 'success' && needs.manylinux.result == 'success' && needs.musllinux.result == 'success'
+    needs: [macos, windows, windows-arm64, manylinux, musllinux, free-threaded-linux]
+    if: always() && needs.macos.result == 'success' && needs.windows.result == 'success' && needs.windows-arm64.result == 'success' && needs.manylinux.result == 'success' && needs.musllinux.result == 'success' && needs.free-threaded-linux.result == 'success'
     steps:
       - name: Downloading all Artifacts
         uses: actions/download-artifact@v4
@@ -245,7 +262,7 @@ jobs:
   release:
     name: Release
     runs-on: ubuntu-24.04
-    needs: [macos, windows, windows-arm64, manylinux, musllinux, merge]
+    needs: [macos, windows, windows-arm64, manylinux, musllinux, free-threaded-linux, merge]
     if: always() && needs.merge.result == 'success'
     steps:
       - uses: actions/download-artifact@v4
