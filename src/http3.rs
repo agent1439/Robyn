@@ -427,14 +427,11 @@ async fn serve_connection(
                             // QUIC connection. A second CONNECT is not an
                             // ordinary application route.
                             if h3_webtransport::server::is_webtransport_request(&request) {
-                                if let Err(error) = send_empty_http3_response(
-                                    &mut stream,
-                                    http::StatusCode::BAD_REQUEST,
-                                )
-                                .await
-                                {
-                                    warn!("Failed to reject a second WebTransport session: {error}");
-                                }
+                                // Without negotiated WebTransport flow control, RFC 9297 /
+                                // the current WebTransport HTTP/3 draft permits only one
+                                // active session per QUIC connection. Reject excess CONNECT
+                                // streams with the protocol-defined H3_REQUEST_REJECTED code.
+                                reject_excess_webtransport_session(&mut stream);
                                 continue;
                             }
 
@@ -576,6 +573,15 @@ async fn serve_connection(
     // The connection's accept stream closed and all already accepted
     // request resolvers have been drained by the loop above.
     Ok(())
+}
+
+fn reject_excess_webtransport_session(stream: &mut H3RequestStream) {
+    // A non-2xx HTTP response is not the protocol rejection signal for an
+    // excessive WebTransport CONNECT. Reset both directions with the H3
+    // application error so compliant clients can distinguish it from an
+    // application-level refusal.
+    stream.stop_stream(h3::error::Code::H3_REQUEST_REJECTED);
+    stream.stop_sending(h3::error::Code::H3_REQUEST_REJECTED);
 }
 
 async fn send_empty_http3_response(
@@ -743,14 +749,7 @@ async fn serve_webtransport_session(
                                 }
                                 Ok(AcceptedBi::Request(request, mut stream)) => {
                                     if h3_webtransport::server::is_webtransport_request(&request) {
-                                        if let Err(error) = send_empty_http3_response(
-                                            &mut stream,
-                                            http::StatusCode::BAD_REQUEST,
-                                        )
-                                        .await
-                                        {
-                                            warn!("Failed to reject a second WebTransport session: {error}");
-                                        }
+                                        reject_excess_webtransport_session(&mut stream);
                                         return;
                                     }
                                     let permit = match Arc::clone(&request_slots).try_acquire_owned() {
