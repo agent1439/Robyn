@@ -7,6 +7,7 @@
 use std::{
     fs::File,
     io::BufReader,
+    collections::HashMap,
     net::{IpAddr, SocketAddr, ToSocketAddrs},
     sync::Arc,
     thread,
@@ -1038,6 +1039,18 @@ async fn handle_request(
         }
     }
 
+    // Match the TCP request adapter's multipart semantics: Python receives
+    // decoded form_data/files and the body contains the concatenated part data.
+    let (body, form_data, files) = match parse_multipart_form(request.headers(), &body) {
+        Ok(Some(parsed)) => parsed,
+        Ok(None) => (body, HashMap::new(), HashMap::new()),
+        Err(error) => {
+            warn!("Invalid HTTP/3 multipart request: {error:#}");
+            send_empty_http3_response(stream, http::StatusCode::BAD_REQUEST).await?;
+            return Ok(());
+        }
+    };
+
     let method = request.method().as_str().to_owned();
     let http_method = match HttpMethod::from_token(&method) {
         Ok(method) => method,
@@ -1078,8 +1091,8 @@ async fn handle_request(
         body,
         Some(remote_address.ip().to_string()),
         &global_request_headers,
-        Some(Default::default()),
-        Some(Default::default()),
+        Some(form_data),
+        Some(files),
     );
 
     // The QUIC runtime uses different Tokio workers from Robyn's TCP server.
@@ -1103,6 +1116,219 @@ async fn handle_request(
     .await;
 
     send_response(stream, response, is_head_request).await
+}
+
+const MAX_MULTIPART_PARTS: usize = 1024;
+const MAX_MULTIPART_PART_HEADERS: usize = 16 * 1024;
+
+/// Decode multipart/form-data in the same shape as Robyn's TCP adapter.
+/// The full body has already been bounded by max_payload_size before parsing.
+fn parse_multipart_form(
+    headers: &http::HeaderMap,
+    raw_body: &[u8],
+) -> Result<Option<(Vec<u8>, HashMap<String, String>, HashMap<String, Vec<u8>>)>> {
+    let Some(content_type) = headers
+        .get(http::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+    else {
+        return Ok(None);
+    };
+    if !content_type
+        .split(';')
+        .next()
+        .is_some_and(|media_type| media_type.trim().eq_ignore_ascii_case("multipart/form-data"))
+    {
+        return Ok(None);
+    }
+
+    let boundary = parse_header_parameter(content_type, "boundary")
+        .ok_or_else(|| anyhow!("multipart/form-data is missing its boundary parameter"))?;
+    if boundary.is_empty()
+        || boundary.len() > 70
+        || boundary.bytes().any(|byte| byte.is_ascii_control())
+    {
+        return Err(anyhow!("multipart boundary is invalid"));
+    }
+
+    let mut delimiter = Vec::with_capacity(boundary.len() + 2);
+    delimiter.extend_from_slice(b"--");
+    delimiter.extend_from_slice(boundary.as_bytes());
+    let mut separator = Vec::with_capacity(delimiter.len() + 2);
+    separator.extend_from_slice(b"\r\n");
+    separator.extend_from_slice(&delimiter);
+
+    let mut form_body = Vec::with_capacity(raw_body.len());
+    let mut form_data = HashMap::new();
+    let mut files = HashMap::new();
+    let (mut position, _) = find_valid_multipart_delimiter(raw_body, &delimiter, 0, false)
+        .ok_or_else(|| anyhow!("multipart body does not contain its opening boundary"))?;
+    let mut part_count = 0usize;
+
+    loop {
+        position += delimiter.len();
+        if raw_body
+            .get(position..position.saturating_add(2))
+            .is_some_and(|suffix| suffix == b"--")
+        {
+            break;
+        }
+        if !raw_body
+            .get(position..position.saturating_add(2))
+            .is_some_and(|suffix| suffix == b"\r\n")
+        {
+            return Err(anyhow!("multipart boundary is not followed by CRLF"));
+        }
+        position += 2;
+
+        let header_end = find_bytes(raw_body, b"\r\n\r\n", position)
+            .ok_or_else(|| anyhow!("multipart part has an unterminated header block"))?;
+        if header_end - position > MAX_MULTIPART_PART_HEADERS {
+            return Err(anyhow!("multipart part headers exceed the configured limit"));
+        }
+        let header_block = &raw_body[position..header_end];
+        let mut field_name = String::new();
+        let mut file_name = None;
+        for line in header_block.split(|byte| *byte == b'\n') {
+            let line = line.strip_suffix(b"\r").unwrap_or(line);
+            let Some(colon) = line.iter().position(|byte| *byte == b':') else {
+                continue;
+            };
+            let header_name = std::str::from_utf8(&line[..colon])
+                .context("multipart header name is not valid UTF-8")?;
+            if header_name.eq_ignore_ascii_case("content-disposition") {
+                let value = std::str::from_utf8(&line[colon + 1..])
+                    .context("multipart Content-Disposition is not valid UTF-8")?
+                    .trim();
+                field_name = parse_header_parameter(value, "name").unwrap_or_default();
+                file_name = parse_header_parameter(value, "filename");
+                break;
+            }
+        }
+
+        let data_start = header_end + 4;
+        let (next_boundary, _) = find_valid_multipart_delimiter(
+            raw_body,
+            &separator,
+            data_start,
+            true,
+        )
+        .ok_or_else(|| anyhow!("multipart body is missing its closing boundary"))?;
+        let data = &raw_body[data_start..next_boundary];
+        form_body.extend_from_slice(data);
+        if let Some(file_name) = file_name {
+            // Preserve the keying convention of Request::from_actix_request,
+            // which indexes uploaded files by the client-supplied filename.
+            files.insert(file_name, data.to_vec());
+        } else if let Ok(text) = std::str::from_utf8(data) {
+            form_data.insert(field_name, text.to_owned());
+        }
+
+        part_count += 1;
+        if part_count > MAX_MULTIPART_PARTS {
+            return Err(anyhow!("multipart request contains too many parts"));
+        }
+
+        // Skip the CRLF prefix and consume the next "--boundary".
+        position = next_boundary + 2;
+        if raw_body.get(position..position.saturating_add(delimiter.len()))
+            != Some(delimiter.as_slice())
+        {
+            return Err(anyhow!("multipart boundary parsing lost synchronization"));
+        }
+    }
+
+    Ok(Some((form_body, form_data, files)))
+}
+
+/// Find a boundary delimiter only when it is followed by CRLF or the final "--".
+fn find_valid_multipart_delimiter(
+    body: &[u8],
+    delimiter: &[u8],
+    from: usize,
+    delimiter_includes_crlf: bool,
+) -> Option<(usize, bool)> {
+    let mut search_from = from;
+    loop {
+        let index = find_bytes(body, delimiter, search_from)?;
+        if !delimiter_includes_crlf
+            && index > 0
+            && body.get(index - 2..index) != Some(&b"\r\n"[..])
+        {
+            search_from = index.saturating_add(1);
+            continue;
+        }
+        let suffix_start = index + delimiter.len();
+        let suffix = body.get(suffix_start..suffix_start.saturating_add(2))?;
+        let is_final = suffix == b"--";
+        if is_final || suffix == b"\r\n" {
+            return Some((index, is_final));
+        }
+        search_from = index.saturating_add(1);
+    }
+}
+
+/// Read one semicolon-delimited MIME parameter, including quoted values.
+fn parse_header_parameter(header_value: &str, parameter_name: &str) -> Option<String> {
+    let mut parameters = Vec::new();
+    let mut start = 0usize;
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for (index, character) in header_value.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if in_quotes && character == '\\' {
+            escaped = true;
+        } else if character == '"' {
+            in_quotes = !in_quotes;
+        } else if character == ';' && !in_quotes {
+            parameters.push(&header_value[start..index]);
+            start = index + character.len_utf8();
+        }
+    }
+    parameters.push(&header_value[start..]);
+
+    for parameter in parameters.into_iter().skip(1) {
+        let Some((name, raw_value)) = parameter.trim().split_once('=') else {
+            continue;
+        };
+        if !name.trim().eq_ignore_ascii_case(parameter_name) {
+            continue;
+        }
+        let raw_value = raw_value.trim();
+        if raw_value.starts_with('"') && raw_value.ends_with('"') && raw_value.len() >= 2 {
+            let inner = &raw_value[1..raw_value.len() - 1];
+            let mut value = String::with_capacity(inner.len());
+            let mut escaped = false;
+            for character in inner.chars() {
+                if escaped {
+                    value.push(character);
+                    escaped = false;
+                } else if character == '\\' {
+                    escaped = true;
+                } else {
+                    value.push(character);
+                }
+            }
+            if escaped {
+                value.push('\\');
+            }
+            return Some(value);
+        }
+        return Some(raw_value.to_owned());
+    }
+    None
+}
+
+fn find_bytes(haystack: &[u8], needle: &[u8], from: usize) -> Option<usize> {
+    if needle.is_empty() || from > haystack.len() || needle.len() > haystack.len() - from {
+        return None;
+    }
+    haystack[from..]
+        .windows(needle.len())
+        .position(|window| window == needle)
+        .map(|offset| from + offset)
 }
 
 fn request_body_exceeds_limit(headers: &http::HeaderMap, max_payload_size: usize) -> bool {
@@ -1284,6 +1510,53 @@ mod tests {
         let headers = Headers::new(None);
         let response = response_to_http3(204, &headers, &Cookies::new());
         assert_eq!(response.status(), http::StatusCode::NO_CONTENT);
+    }
+
+    #[test]
+    fn multipart_parser_extracts_text_fields_files_and_concatenated_body() {
+        let mut headers = http::HeaderMap::new();
+        headers.insert(
+            http::header::CONTENT_TYPE,
+            "multipart/form-data; boundary=RobynBoundary".parse().unwrap(),
+        );
+        let body = concat!(
+            "--RobynBoundary\r\n",
+            "Content-Disposition: form-data; name=\"username\"\r\n",
+            "Content-Type: text/plain; charset=utf-8\r\n",
+            "\r\n",
+            "robyn\r\n",
+            "--RobynBoundary\r\n",
+            "Content-Disposition: form-data; name=\"upload\"; filename=\"hello.txt\"\r\n",
+            "Content-Type: text/plain\r\n",
+            "\r\n",
+            "hello file\r\n",
+            "--RobynBoundary--\r\n"
+        );
+
+        let (body, form_data, files) =
+            parse_multipart_form(&headers, body.as_bytes()).unwrap().unwrap();
+
+        assert_eq!(form_data.get("username").map(String::as_str), Some("robyn"));
+        assert_eq!(
+            files.get("hello.txt").map(Vec::as_slice),
+            Some(b"hello file".as_slice())
+        );
+        assert_eq!(body, b"robynhello file");
+    }
+
+    #[test]
+    fn multipart_parser_supports_quoted_boundaries_and_rejects_malformed_input() {
+        let mut headers = http::HeaderMap::new();
+        headers.insert(
+            http::header::CONTENT_TYPE,
+            "Multipart/Form-Data; charset=utf-8; boundary=\"quoted-boundary\""
+                .parse()
+                .unwrap(),
+        );
+        assert!(parse_multipart_form(&headers, b"not multipart").is_err());
+
+        headers.insert(http::header::CONTENT_TYPE, "application/json".parse().unwrap());
+        assert!(parse_multipart_form(&headers, b"{}").unwrap().is_none());
     }
 
     #[test]
