@@ -380,12 +380,6 @@ impl Server {
         Ok(())
     }
 
-    /// Starts the native HTTP/3 + QUIC listener in this process.
-    ///
-    /// The listener shares Robyn's routing, middleware, and Python handler
-    /// dispatcher with the TCP listener. HTTP/3 requires a TLS certificate
-    /// and private key because QUIC mandates TLS 1.3.
-    #[pyo3(signature = (host, port, certfile, keyfile, workers=1))]
     /// Configure the native HTTP/3 + QUIC listener.
     ///
     /// The listener starts after the application startup handler completes.
