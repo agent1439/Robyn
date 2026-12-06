@@ -1,0 +1,429 @@
+//! Native HTTP/3 server over QUIC.
+//!
+//! The listener is started on a dedicated Tokio runtime in the same process.
+//! The HTTP/3 adapter decodes HTTP/3 requests, then calls the same Robyn
+//! dispatcher used by the Actix HTTP/1.1 + HTTP/2 frontend.
+
+use std::{
+    fs::File,
+    io::BufReader,
+    net::{SocketAddr, ToSocketAddrs},
+    sync::Arc,
+    thread,
+};
+
+use anyhow::{anyhow, Context, Result};
+use bytes::{Buf, Bytes};
+use h3_quinn::Connection as H3QuinnConnection;
+use log::{error, warn};
+use pyo3::{prelude::*, types::PyBytes};
+use quinn::{crypto::rustls::QuicServerConfig, Endpoint, ServerConfig as QuinnServerConfig};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use tokio::runtime::Builder as RuntimeBuilder;
+
+use crate::{
+    routers::{const_router::ConstRouter, http_router::HttpRouter, middleware_router::MiddlewareRouter},
+    server::dispatch_request,
+    types::{
+        cookie::Cookies,
+        function_info::FunctionInfo,
+        headers::Headers,
+        request::Request,
+        response::{Response, ResponseType},
+        HttpMethod,
+    },
+};
+
+const ALPN_H3: &[u8] = b"h3";
+const DEFAULT_MAX_PAYLOAD_SIZE: usize = 1_000_000;
+
+/// Start the HTTP/3 listener in this process without blocking the Python event loop.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn start(
+    host: String,
+    port: u16,
+    certfile: String,
+    keyfile: String,
+    workers: usize,
+    max_payload_size: usize,
+    router: Arc<HttpRouter>,
+    const_router: Arc<ConstRouter>,
+    middleware_router: Arc<MiddlewareRouter>,
+    global_request_headers: Arc<Headers>,
+    global_response_headers: Arc<Headers>,
+    excluded_response_headers_paths: Option<Vec<String>>,
+) -> Result<()> {
+    thread::Builder::new()
+        .name("robyn-http3".to_owned())
+        .spawn(move || {
+            let runtime = match RuntimeBuilder::new_multi_thread()
+                .worker_threads(workers.max(1))
+                .enable_all()
+                .build()
+            {
+                Ok(runtime) => runtime,
+                Err(error) => {
+                    error!("Failed to create HTTP/3 runtime: {error}");
+                    return;
+                }
+            };
+
+            if let Err(error) = runtime.block_on(serve(
+                host,
+                port,
+                certfile,
+                keyfile,
+                max_payload_size,
+                router,
+                const_router,
+                middleware_router,
+                global_request_headers,
+                global_response_headers,
+                excluded_response_headers_paths,
+            )) {
+                error!("HTTP/3 server stopped: {error:#}");
+            }
+        })
+        .context("failed to start HTTP/3 runtime thread")?;
+
+    Ok(())
+}
+
+fn make_server_config(certfile: &str, keyfile: &str) -> Result<QuinnServerConfig> {
+    let cert_file = File::open(certfile).with_context(|| format!("cannot open TLS certificate {certfile}"))?;
+    let key_file = File::open(keyfile).with_context(|| format!("cannot open TLS private key {keyfile}"))?;
+
+    let certs: Vec<CertificateDer<'static>> =
+        rustls_pemfile::certs(&mut BufReader::new(cert_file))
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .context("failed to parse PEM certificate chain")?;
+    if certs.is_empty() {
+        return Err(anyhow!("TLS certificate file contains no certificates"));
+    }
+
+    let key: PrivateKeyDer<'static> =
+        rustls_pemfile::private_key(&mut BufReader::new(key_file))
+            .context("failed to parse PEM private key")?
+            .ok_or_else(|| anyhow!("TLS private key file contains no supported private key"))?;
+
+    // With ring enabled explicitly, make the provider deterministic instead of
+    // depending on another extension having installed a process-global provider.
+    let _ = rustls::crypto::ring::default_provider().install_default();
+
+    let mut tls = rustls::ServerConfig::builder()
+        .with_no_client_auth()
+        .with_single_cert(certs, key)
+        .context("invalid TLS certificate/private-key pair")?;
+    tls.alpn_protocols = vec![ALPN_H3.to_vec()];
+
+    let crypto = QuicServerConfig::try_from(tls)
+        .context("failed to create QUIC TLS configuration")?;
+    Ok(QuinnServerConfig::with_crypto(Arc::new(crypto)))
+}
+
+async fn serve(
+    host: String,
+    port: u16,
+    certfile: String,
+    keyfile: String,
+    max_payload_size: usize,
+    router: Arc<HttpRouter>,
+    const_router: Arc<ConstRouter>,
+    middleware_router: Arc<MiddlewareRouter>,
+    global_request_headers: Arc<Headers>,
+    global_response_headers: Arc<Headers>,
+    excluded_response_headers_paths: Option<Vec<String>>,
+) -> Result<()> {
+    let address = format!("{host}:{port}")
+        .to_socket_addrs()
+        .with_context(|| format!("failed to resolve HTTP/3 bind address {host}:{port}"))?
+        .next()
+        .ok_or_else(|| anyhow!("HTTP/3 bind address {host}:{port} resolved to no addresses"))?;
+
+    let endpoint = Endpoint::server(make_server_config(&certfile, &keyfile)?, address)
+        .with_context(|| format!("failed to bind HTTP/3 UDP socket to {address}"))?;
+
+    log::info!("HTTP/3 listening on https://{address} (UDP)");
+
+    while let Some(incoming) = endpoint.accept().await {
+        let router = Arc::clone(&router);
+        let const_router = Arc::clone(&const_router);
+        let middleware_router = Arc::clone(&middleware_router);
+        let global_request_headers = Arc::clone(&global_request_headers);
+        let global_response_headers = Arc::clone(&global_response_headers);
+        let excluded_response_headers_paths = excluded_response_headers_paths.clone();
+
+        tokio::spawn(async move {
+            let connection = match incoming.await {
+                Ok(connection) => connection,
+                Err(error) => {
+                    warn!("HTTP/3 QUIC handshake failed: {error}");
+                    return;
+                }
+            };
+
+            if let Err(error) = serve_connection(
+                connection,
+                max_payload_size,
+                router,
+                const_router,
+                middleware_router,
+                global_request_headers,
+                global_response_headers,
+                excluded_response_headers_paths,
+            )
+            .await
+            {
+                warn!("HTTP/3 connection ended: {error:#}");
+            }
+        });
+    }
+
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn serve_connection(
+    quic_connection: quinn::Connection,
+    max_payload_size: usize,
+    router: Arc<HttpRouter>,
+    const_router: Arc<ConstRouter>,
+    middleware_router: Arc<MiddlewareRouter>,
+    global_request_headers: Arc<Headers>,
+    global_response_headers: Arc<Headers>,
+    excluded_response_headers_paths: Option<Vec<String>>,
+) -> Result<()> {
+    let remote_address = quic_connection.remote_address();
+    let transport = H3QuinnConnection::new(quic_connection);
+    let mut builder = h3::server::builder();
+    // Advertise the standard HTTP/3 extension settings needed by WebTransport.
+    // The WebTransport session dispatcher is registered separately from ordinary
+    // HTTP routes; HTTP/3 itself works even when an application has no WT routes.
+    builder
+        .enable_extended_connect(true)
+        .enable_datagram(true)
+        .enable_webtransport(true)
+        .max_webtransport_sessions(100);
+
+    let mut connection = builder.build(transport).await.context("failed to initialize HTTP/3 connection")?;
+
+    while let Some(resolver) = connection.accept().await.context("HTTP/3 request accept failed")? {
+        let router = Arc::clone(&router);
+        let const_router = Arc::clone(&const_router);
+        let middleware_router = Arc::clone(&middleware_router);
+        let global_request_headers = Arc::clone(&global_request_headers);
+        let global_response_headers = Arc::clone(&global_response_headers);
+        let excluded_response_headers_paths = excluded_response_headers_paths.clone();
+
+        tokio::spawn(async move {
+            let (request, mut stream) = match resolver.resolve_request().await {
+                Ok(request) => request,
+                Err(error) => {
+                    warn!("Failed to decode HTTP/3 request: {error}");
+                    return;
+                }
+            };
+
+            if let Err(error) = handle_request(
+                request,
+                &mut stream,
+                remote_address,
+                max_payload_size,
+                router,
+                const_router,
+                middleware_router,
+                global_request_headers,
+                global_response_headers,
+                excluded_response_headers_paths,
+            )
+            .await
+            {
+                warn!("HTTP/3 request failed: {error:#}");
+            }
+        });
+    }
+
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_request<S>(
+    request: http::Request<()>,
+    stream: &mut h3::server::RequestStream<S, Bytes>,
+    remote_address: SocketAddr,
+    max_payload_size: usize,
+    router: Arc<HttpRouter>,
+    const_router: Arc<ConstRouter>,
+    middleware_router: Arc<MiddlewareRouter>,
+    global_request_headers: Arc<Headers>,
+    global_response_headers: Arc<Headers>,
+    excluded_response_headers_paths: Option<Vec<String>>,
+) -> Result<()>
+where
+    S: h3::quic::BidiStream<Bytes> + Send,
+    <S as h3::quic::BidiStream<Bytes>>::SendStream: Send,
+    <S as h3::quic::BidiStream<Bytes>>::RecvStream: Send,
+{
+    let mut body = Vec::new();
+    while let Some(mut chunk) = stream.recv_data().await.context("failed to read HTTP/3 request body")? {
+        let bytes = chunk.copy_to_bytes(chunk.remaining());
+        if body.len().saturating_add(bytes.len()) > max_payload_size {
+            let response = http::Response::builder()
+                .status(http::StatusCode::PAYLOAD_TOO_LARGE)
+                .body(())
+                .unwrap();
+            stream.send_response(response).await?;
+            stream.finish().await?;
+            return Ok(());
+        }
+        body.extend_from_slice(&bytes);
+    }
+
+    let mut headers = Headers::new(None);
+    for (name, value) in request.headers() {
+        if let Ok(value) = value.to_str() {
+            headers.append(name.as_str().to_owned(), value.to_owned());
+        }
+    }
+
+    let method = request.method().as_str().to_owned();
+    let http_method = match HttpMethod::from_token(&method) {
+        Ok(method) => method,
+        Err(_) => {
+            let response = http::Response::builder()
+                .status(http::StatusCode::METHOD_NOT_ALLOWED)
+                .body(())
+                .unwrap();
+            stream.send_response(response).await?;
+            stream.finish().await?;
+            return Ok(());
+        }
+    };
+
+    let uri = request.uri();
+    let scheme = uri.scheme_str().unwrap_or("https").to_owned();
+    let host = uri.authority().map(|authority| authority.as_str()).unwrap_or_default().to_owned();
+    let path_and_query = uri.path_and_query().map(|value| value.as_str()).unwrap_or("/");
+    let (path, query) = path_and_query.split_once('?').unwrap_or((path_and_query, ""));
+    let request = Request::from_parts(
+        method,
+        scheme,
+        host,
+        path.to_owned(),
+        query.to_owned(),
+        headers,
+        body,
+        Some(remote_address.ip().to_string()),
+        &global_request_headers,
+        Some(Default::default()),
+        Some(Default::default()),
+    );
+
+    let response = dispatch_request(
+        request,
+        http_method,
+        router,
+        const_router,
+        middleware_router,
+        global_response_headers,
+        excluded_response_headers_paths,
+    )
+    .await;
+
+    send_response(stream, response).await
+}
+
+async fn send_response<S>(
+    stream: &mut h3::server::RequestStream<S, Bytes>,
+    response: ResponseType,
+) -> Result<()>
+where
+    S: h3::quic::BidiStream<Bytes> + Send,
+    <S as h3::quic::BidiStream<Bytes>>::SendStream: Send,
+    <S as h3::quic::BidiStream<Bytes>>::RecvStream: Send,
+{
+    match response {
+        ResponseType::Standard(response) => {
+            let wire_response = response_to_http3(
+                response.status_code,
+                &response.headers,
+                &response.cookies,
+            );
+            stream.send_response(wire_response).await?;
+            if !response.description.is_empty() {
+                stream.send_data(Bytes::from(response.description)).await?;
+            }
+            stream.finish().await?;
+        }
+        ResponseType::Streaming(response) => {
+            let wire_response =
+                response_to_http3(response.status_code, &response.headers, &Cookies::new());
+            stream.send_response(wire_response).await?;
+
+            let mut generator = response.content_generator;
+            loop {
+                let next = tokio::task::spawn_blocking(move || next_python_chunk(generator)).await?;
+                match next {
+                    Some((chunk, next_generator)) => {
+                        generator = next_generator;
+                        if !chunk.is_empty() {
+                            stream.send_data(Bytes::from(chunk)).await?;
+                        }
+                    }
+                    None => break,
+                }
+            }
+            stream.finish().await?;
+        }
+    }
+    Ok(())
+}
+
+fn response_to_http3(status: u16, headers: &Headers, cookies: &Cookies) -> http::Response<()> {
+    let status = http::StatusCode::from_u16(status).unwrap_or(http::StatusCode::INTERNAL_SERVER_ERROR);
+    let mut builder = http::Response::builder().status(status);
+
+    // HTTP/2 and HTTP/3 forbid connection-specific headers.
+    for (name, value) in headers.multi_items() {
+        if matches!(name.as_str(), "connection" | "keep-alive" | "proxy-connection" | "transfer-encoding" | "upgrade") {
+            continue;
+        }
+        if http::header::HeaderName::from_bytes(name.as_bytes()).is_ok()
+            && http::header::HeaderValue::from_str(&value).is_ok()
+        {
+            builder = builder.header(name, value);
+        }
+    }
+
+    for (name, cookie) in &cookies.cookies {
+        match cookie.to_header_value(name) {
+            Ok(value) => builder = builder.header(http::header::SET_COOKIE, value),
+            Err(error) => warn!("Skipping invalid Set-Cookie value for {name}: {error}"),
+        }
+    }
+
+    builder.body(()).unwrap_or_else(|_| http::Response::new(()))
+}
+
+fn next_python_chunk(generator: Py<PyAny>) -> Option<(Vec<u8>, Py<PyAny>)> {
+    Python::attach(|py| {
+        let output = match generator.bind(py).call_method0("__next__") {
+            Ok(output) => output,
+            Err(error) => {
+                if !error.is_instance_of::<pyo3::exceptions::PyStopIteration>(py) {
+                    error!("HTTP/3 streaming generator failed: {error}");
+                }
+                return None;
+            }
+        };
+
+        if let Ok(bytes) = output.downcast::<PyBytes>() {
+            Some((bytes.as_bytes().to_vec(), generator))
+        } else if let Ok(text) = output.extract::<String>() {
+            Some((text.into_bytes(), generator))
+        } else {
+            warn!("HTTP/3 streaming generator yielded a value other than str or bytes");
+            None
+        }
+    })
+}

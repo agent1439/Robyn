@@ -3,6 +3,7 @@ mod blocking;
 mod callbacks;
 mod conversion;
 mod executors;
+mod http3;
 mod io_helpers;
 mod routers;
 mod runtime;

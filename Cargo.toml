@@ -8,7 +8,6 @@ license = "BSD License (BSD)"
 homepage = "https://github.com/sparckles/robyn"
 readme = "README.md"
 
-# See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 [lib]
 name = "robyn"
 crate-type = ["cdylib", "rlib"]
@@ -39,6 +38,17 @@ once_cell = "1.8.0"
 actix-multipart = "0.6.1"
 parking_lot = "0.12.3"
 crossbeam-channel = "0.5"
+
+# Native HTTP/3 over QUIC. h3-quinn enables HTTP/3 datagram plumbing so that
+# WebTransport support can use the same QUIC connection in the next layer.
+bytes = "1"
+http = "1"
+h3 = "0.0.8"
+h3-quinn = { version = "0.0.10", features = ["datagram"] }
+h3-webtransport = "0.1.2"
+quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
+rustls = { version = "0.23", default-features = false, features = ["std", "ring"] }
+rustls-pemfile = "2"
 
 [features]
 io-uring = ["actix-web/experimental-io-uring"]
