@@ -65,9 +65,16 @@ impl CachedResponse {
         headers
             .iter()
             .filter(|(name, _)| {
+                // Keep Connection temporarily so send_cached_response can
+                // remove every field it nominates across the route + global
+                // header sets. The Connection field itself is never emitted.
                 !matches!(
                     name.as_str(),
-                    "connection" | "keep-alive" | "proxy-connection" | "transfer-encoding" | "upgrade"
+                    "keep-alive"
+                        | "proxy-connection"
+                        | "transfer-encoding"
+                        | "upgrade"
+                        | "te"
                 )
             })
             .filter_map(|(name, value)| {
