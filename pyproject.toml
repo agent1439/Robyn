@@ -31,7 +31,7 @@ dependencies = [
   "rustimport == 1.3.4",
   # conditional
   "watchdog >= 6.0.0, < 7.0.0",
-  "uvloop >= 0.23.0, < 0.24.0; sys_platform != 'win32' and sys_platform != 'cygwin' and platform_python_implementation == 'CPython' and platform_machine != 'armv7l',
+  "uvloop >= 0.23.0, < 0.24.0; sys_platform != 'win32' and sys_platform != 'cygwin' and platform_python_implementation == 'CPython' and platform_machine != 'armv7l'",
 ]
 
 [project.optional-dependencies]
