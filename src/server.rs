@@ -40,7 +40,15 @@ const MAX_PAYLOAD_SIZE: &str = "ROBYN_MAX_PAYLOAD_SIZE";
 const DEFAULT_MAX_PAYLOAD_SIZE: usize = 1_000_000; // 1Mb
 
 static STARTED: AtomicBool = AtomicBool::new(false);
-static HTTP3_STARTED: AtomicBool = AtomicBool::new(false);
+
+#[derive(Clone)]
+struct Http3Config {
+    host: String,
+    port: u16,
+    certfile: String,
+    keyfile: String,
+    workers: usize,
+}
 
 #[derive(Clone)]
 struct Directory {
@@ -62,6 +70,7 @@ pub struct Server {
     startup_handler: Option<Arc<FunctionInfo>>,
     shutdown_handler: Option<Arc<FunctionInfo>>,
     excluded_response_headers_paths: Option<Vec<String>>,
+    http3_config: Option<Http3Config>,
 }
 
 #[pymethods]
@@ -79,6 +88,7 @@ impl Server {
             startup_handler: None,
             shutdown_handler: None,
             excluded_response_headers_paths: None,
+            http3_config: None,
         }
     }
 
@@ -119,6 +129,7 @@ impl Server {
         let shutdown_handler = self.shutdown_handler.clone();
 
         let excluded_response_headers_paths = self.excluded_response_headers_paths.clone();
+        let http3_config = self.http3_config.clone();
 
         let _ = TASK_LOCALS.get_or_try_init(|| {
             Python::attach(|py| {
@@ -136,16 +147,46 @@ impl Server {
                 ))
             })?;
 
+        let (startup_tx, startup_rx) =
+            std::sync::mpsc::sync_channel::<Result<(), String>>(1);
+
         thread::spawn(move || {
             actix_web::rt::System::new().block_on(async move {
                 let task_locals = Python::attach(|py| TASK_LOCALS.get().unwrap().clone_ref(py));
-                execute_startup_handler(startup_handler, &task_locals)
-                    .await
-                    .unwrap();
+                if let Err(error) = execute_startup_handler(startup_handler, &task_locals).await {
+                    let _ = startup_tx.send(Err(format!("Robyn startup handler failed: {error}")));
+                    return;
+                }
 
                 if !middleware_router.has_any_middleware() {
                     const_router.bake_global_headers(&global_response_headers);
                 }
+
+                if let Some(config) = http3_config {
+                    match crate::http3::start(
+                        config.host,
+                        config.port,
+                        config.certfile,
+                        config.keyfile,
+                        config.workers,
+                        max_payload_size,
+                        Arc::clone(&router),
+                        Arc::clone(&const_router),
+                        Arc::clone(&middleware_router),
+                        Arc::clone(&global_request_headers),
+                        Arc::clone(&global_response_headers),
+                        excluded_response_headers_paths.clone(),
+                        Arc::new(Python::attach(|py| task_locals.clone_ref(py))),
+                    ) {
+                        Ok(()) => {}
+                        Err(error) => {
+                            let _ = startup_tx.send(Err(format!("Failed to start HTTP/3: {error:#}")));
+                            return;
+                        }
+                    }
+                }
+
+                let _ = startup_tx.send(Ok(()));
 
                 HttpServer::new(move || {
                     let mut app = App::new();
@@ -297,6 +338,23 @@ impl Server {
             });
         });
 
+        match startup_rx.recv_timeout(std::time::Duration::from_secs(20)) {
+            Ok(Ok(())) => {}
+            Ok(Err(message)) => {
+                return Err(PyRuntimeError::new_err(message));
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                return Err(PyRuntimeError::new_err(
+                    "Robyn server thread exited before startup completed",
+                ));
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                return Err(PyRuntimeError::new_err(
+                    "Timed out waiting for Robyn listeners to start",
+                ));
+            }
+        }
+
         let event_loop = event_loop.call_method0("run_forever");
         if event_loop.is_err() {
             if let Some(function) = shutdown_handler {
@@ -329,57 +387,32 @@ impl Server {
     /// dispatcher with the TCP listener. HTTP/3 requires a TLS certificate
     /// and private key because QUIC mandates TLS 1.3.
     #[pyo3(signature = (host, port, certfile, keyfile, workers=1))]
+    /// Configure the native HTTP/3 + QUIC listener.
+    ///
+    /// The listener is started after the application startup handler completes,
+    /// so HTTP/3 requests cannot race application initialization.
+    #[pyo3(signature = (host, port, certfile, keyfile, workers=1))]
     pub fn start_http3(
-        &self,
-        py: Python,
+        &mut self,
+        _py: Python,
         host: String,
         port: u16,
         certfile: String,
         keyfile: String,
         workers: usize,
     ) -> PyResult<()> {
-        if HTTP3_STARTED.load(Relaxed) {
-            return Ok(());
+        if self.http3_config.is_some() {
+            return Err(PyValueError::new_err("HTTP/3 has already been configured"));
         }
 
-        let asyncio = py.import("asyncio")?;
-        let event_loop = asyncio.call_method0("get_event_loop")?;
-        let task_locals = pyo3_async_runtimes::TaskLocals::new(event_loop).copy_context(py)?;
-        let task_locals = Arc::new(task_locals);
-
-        let max_payload_size = env::var(MAX_PAYLOAD_SIZE)
-            .unwrap_or(DEFAULT_MAX_PAYLOAD_SIZE.to_string())
-            .trim()
-            .parse::<usize>()
-            .map_err(|error| {
-                PyValueError::new_err(format!(
-                    "Failed to parse environment variable {MAX_PAYLOAD_SIZE} - {error}"
-                ))
-            })?;
-
-        HTTP3_STARTED
-            .compare_exchange(false, true, SeqCst, Relaxed)
-            .map_err(|_| PyRuntimeError::new_err("HTTP/3 listener has already been started"))?;
-
-        crate::http3::start(
+        self.http3_config = Some(Http3Config {
             host,
             port,
             certfile,
             keyfile,
-            workers.max(1),
-            max_payload_size,
-            Arc::clone(&self.router),
-            Arc::clone(&self.const_router),
-            Arc::clone(&self.middleware_router),
-            Arc::clone(&self.global_request_headers),
-            Arc::clone(&self.global_response_headers),
-            self.excluded_response_headers_paths.clone(),
-            task_locals,
-        )
-        .map_err(|error| {
-            HTTP3_STARTED.store(false, Relaxed);
-            PyRuntimeError::new_err(format!("Failed to start HTTP/3: {error:#}"))
-        })
+            workers: workers.max(1),
+        });
+        Ok(())
     }
 
     pub fn add_directory(
