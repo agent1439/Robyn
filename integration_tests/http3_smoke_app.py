@@ -17,6 +17,14 @@ async def async_route():
     return {"protocol": "HTTP/3", "kind": "async"}
 
 
+@app.post("/echo")
+def echo_route(request):
+    return {
+        "body": request.body,
+        "query": request.query_params.get("value"),
+    }
+
+
 @app.get("/stream")
 def streaming_route():
     def chunks():

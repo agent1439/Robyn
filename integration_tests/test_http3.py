@@ -96,20 +96,30 @@ def _make_http3_protocol():
                 if queue is not None:
                     queue.put_nowait(event)
 
-        async def request(self, port: int, path: str):
+        async def request(self, port: int, path: str, method: str = "GET", body: bytes = b""):
             stream_id = self._quic.get_next_available_stream_id()
             queue = asyncio.Queue()
             self.responses[stream_id] = queue
+            headers = [
+                (b":method", method.encode()),
+                (b":scheme", b"https"),
+                (b":authority", f"localhost:{port}".encode()),
+                (b":path", path.encode()),
+            ]
+            if body:
+                headers.extend(
+                    [
+                        (b"content-length", str(len(body)).encode()),
+                        (b"content-type", b"text/plain"),
+                    ]
+                )
             self.http.send_headers(
                 stream_id=stream_id,
-                headers=[
-                    (b":method", b"GET"),
-                    (b":scheme", b"https"),
-                    (b":authority", f"localhost:{port}".encode()),
-                    (b":path", path.encode()),
-                ],
-                end_stream=True,
+                headers=headers,
+                end_stream=not body,
             )
+            if body:
+                self.http.send_data(stream_id=stream_id, data=body, end_stream=True)
             self.transmit()
 
             status = None
@@ -153,6 +163,12 @@ async def _exercise_http3(port: int):
             return await asyncio.gather(
                 client.request(port, "/sync"),
                 client.request(port, "/async"),
+                client.request(
+                    port,
+                    "/echo?value=quic",
+                    method="POST",
+                    body=b"request-body-over-http3",
+                ),
                 client.request(port, "/stream"),
             )
 
@@ -163,12 +179,18 @@ async def _exercise_http3(port: int):
     for responses in (first, second):
         sync_status, sync_body = responses[0]
         async_status, async_body = responses[1]
-        stream_status, stream_body = responses[2]
+        echo_status, echo_body = responses[2]
+        stream_status, stream_body = responses[3]
 
         assert sync_status == 200
         assert json.loads(sync_body) == {"protocol": "HTTP/3", "kind": "sync"}
         assert async_status == 200
         assert json.loads(async_body) == {"protocol": "HTTP/3", "kind": "async"}
+        assert echo_status == 200
+        assert json.loads(echo_body) == {
+            "body": "request-body-over-http3",
+            "query": "quic",
+        }
         assert stream_status == 200
         assert stream_body == b"robyn-http3-stream"
 
