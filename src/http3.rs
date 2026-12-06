@@ -121,7 +121,11 @@ pub(crate) fn start(
     }
 }
 
-fn make_server_config(certfile: &str, keyfile: &str) -> Result<QuinnServerConfig> {
+fn make_server_config(
+    certfile: &str,
+    keyfile: &str,
+    max_incoming: usize,
+) -> Result<QuinnServerConfig> {
     let cert_file = File::open(certfile).with_context(|| format!("cannot open TLS certificate {certfile}"))?;
     let key_file = File::open(keyfile).with_context(|| format!("cannot open TLS private key {keyfile}"))?;
 
@@ -150,7 +154,10 @@ fn make_server_config(certfile: &str, keyfile: &str) -> Result<QuinnServerConfig
 
     let crypto = QuicServerConfig::try_from(tls)
         .context("failed to create QUIC TLS configuration")?;
-    Ok(QuinnServerConfig::with_crypto(Arc::new(crypto)))
+    let mut config = QuinnServerConfig::with_crypto(Arc::new(crypto));
+    // Bound half-open connection state as well as accepted connection tasks.
+    config.max_incoming(max_incoming.max(1));
+    Ok(config)
 }
 
 async fn serve(
@@ -180,10 +187,15 @@ async fn serve(
         .next()
         .ok_or_else(|| anyhow!("HTTP/3 bind address {host}:{port} resolved to no addresses"))?;
 
-    let endpoint = Endpoint::server(make_server_config(&certfile, &keyfile)?, address)
-        .with_context(|| format!("failed to bind HTTP/3 UDP socket to {address}"))?;
+    let max_quic_connections = max_in_flight_requests.saturating_mul(2).max(64);
+    let endpoint = Endpoint::server(
+        make_server_config(&certfile, &keyfile, max_quic_connections)?,
+        address,
+    )
+    .with_context(|| format!("failed to bind HTTP/3 UDP socket to {address}"))?;
 
     log::info!("HTTP/3 listening on https://{address} (UDP)");
+    let connection_slots = Arc::new(Semaphore::new(max_quic_connections));
     let request_slots = Arc::new(Semaphore::new(max_in_flight_requests.max(1)));
     // WebTransport sessions are long-lived and must not consume the same
     // permits as short-lived HTTP requests, otherwise a handful of sessions
@@ -193,6 +205,15 @@ async fn serve(
     let _ = ready_tx.send(Ok(()));
 
     while let Some(incoming) = endpoint.accept().await {
+        let connection_permit = match Arc::clone(&connection_slots).try_acquire_owned() {
+            Ok(permit) => permit,
+            Err(_) => {
+                // Refuse excess QUIC handshakes immediately instead of
+                // queueing unbounded connection tasks on a constrained host.
+                incoming.refuse();
+                continue;
+            }
+        };
         let router = Arc::clone(&router);
         let const_router = Arc::clone(&const_router);
         let middleware_router = Arc::clone(&middleware_router);
@@ -203,6 +224,7 @@ async fn serve(
         let webtransport_slots = Arc::clone(&webtransport_slots);
 
         tokio::spawn(async move {
+            let _connection_permit = connection_permit;
             let connection = match incoming.await {
                 Ok(connection) => connection,
                 Err(error) => {
