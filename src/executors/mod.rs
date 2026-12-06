@@ -21,15 +21,14 @@ use crate::types::{
     MiddlewareReturn,
 };
 
-/// Cached standard-library JSON encoder. Resolved once and reused by the
-/// native response fast path so `dict` and `list` handlers avoid creating
-/// a Python `Response` object.
+/// Cached Robyn JSON encoder. It selects the optional orjson accelerator only
+/// on GIL-enabled CPython; free-threaded builds always use the stdlib fallback.
 static JSON_DUMPS: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
 
 fn json_dumps<'py>(py: Python<'py>) -> PyResult<&'py Bound<'py, PyAny>> {
     Ok(JSON_DUMPS
         .get_or_try_init(py, || -> PyResult<Py<PyAny>> {
-            Ok(py.import("json")?.getattr("dumps")?.unbind())
+            Ok(py.import("robyn.jsonify")?.getattr("dumps")?.unbind())
         })?
         .bind(py))
 }
@@ -113,11 +112,7 @@ fn extract_response_type_fast(output: &Bound<'_, PyAny>) -> PyResult<ResponseTyp
     //    dict/list subclasses as their base type by default.
     if output.downcast::<PyDict>().is_ok() || output.downcast::<PyList>().is_ok() {
         let dumps = json_dumps(py)?;
-        let kwargs = PyDict::new(py);
-        kwargs.set_item("ensure_ascii", false)?;
-        kwargs.set_item("separators", (",", ":"))?;
-        kwargs.set_item("allow_nan", false)?;
-        let encoded = dumps.call((output,), Some(&kwargs))?;
+        let encoded = dumps.call1((output,))?;
         let bytes = encoded.extract::<String>()?.into_bytes();
         return Ok(ResponseType::Standard(response_from_bytes(
             bytes,
