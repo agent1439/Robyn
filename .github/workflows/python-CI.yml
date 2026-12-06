@@ -83,10 +83,16 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Install build and test dependencies
         run: |
+          # Use a virtual environment so maturin develop can install the
+          # compiled PyO3 extension into the free-threaded interpreter.
+          python -m venv .venv
+          echo "$GITHUB_WORKSPACE/.venv/bin" >> "$GITHUB_PATH"
+          source .venv/bin/activate
           python -m pip install --upgrade pip
           python -m pip install "maturin>=1.15.0,<2.0"
           python -m pip install "pytest>=9.0.2" "pytest-codspeed>=4.2.0" "requests==2.28.2" "websocket-client==1.5.0"
-          python -m pip install ".[pydantic]"
+          python -m pip install -e ".[pydantic]"
+          maturin develop --release
       - name: Verify Robyn keeps the GIL disabled
         run: |
           python - <<'PY'
