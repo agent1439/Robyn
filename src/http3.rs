@@ -48,7 +48,6 @@ use crate::{
 
 const ALPN_H3: &[u8] = b"h3";
 const MAX_HTTP3_HEADER_LIST_SIZE: u64 = 64 * 1024;
-const MAX_PENDING_HTTP3_REQUEST_HEADERS: usize = 128;
 const HTTP3_CONNECTION_QUEUE_CAPACITY: usize = 32;
 
 type Http3ConnectionWork = (quinn::Connection, OwnedSemaphorePermit);
@@ -65,6 +64,7 @@ struct Http3ConnectionState {
     task_locals: Arc<TaskLocals>,
     request_slots: Arc<Semaphore>,
     webtransport_slots: Arc<Semaphore>,
+    pending_header_slots: Arc<Semaphore>,
 }
 
 /// Start the HTTP/3 listener in this process without blocking the Python event loop.
@@ -251,6 +251,10 @@ async fn serve(
     log::info!("HTTP/3 listening on https://{address} (UDP)");
     let connection_slots = Arc::new(Semaphore::new(max_quic_connections));
     let request_slots = Arc::new(Semaphore::new(max_in_flight_requests.max(1)));
+    // Pending request-header resolvers are shared across all QUIC connections.
+    // A per-connection limit multiplies by the connection count and can still
+    // create a large task backlog on a constrained server.
+    let pending_header_slots = Arc::new(Semaphore::new(max_in_flight_requests.max(1)));
     // WebTransport sessions are long-lived and must not consume the same
     // permits as short-lived HTTP requests, otherwise a handful of sessions
     // could starve the ordinary HTTP/3 request pool on a small server.
@@ -268,6 +272,7 @@ async fn serve(
         task_locals,
         request_slots,
         webtransport_slots,
+        pending_header_slots,
     };
     let mut connection_workers = Vec::with_capacity(worker_count);
     for worker_index in 0..worker_count {
@@ -362,6 +367,7 @@ fn spawn_connection_worker(
                             state.task_locals,
                             state.request_slots,
                             state.webtransport_slots,
+                            state.pending_header_slots,
                         )
                         .await
                         {
@@ -389,6 +395,7 @@ async fn serve_connection(
     task_locals: Arc<TaskLocals>,
     request_slots: Arc<Semaphore>,
     webtransport_slots: Arc<Semaphore>,
+    pending_header_slots: Arc<Semaphore>,
 ) -> Result<()> {
     let remote_address = quic_connection.remote_address();
     let transport = H3QuinnConnection::new(quic_connection);
@@ -422,7 +429,6 @@ async fn serve_connection(
     // request stream must not block accepting later streams or processing
     // connection control traffic (including QUIC/HTTP3 flow-control updates).
     let mut pending_requests = tokio::task::JoinSet::new();
-    let pending_request_slots = Arc::new(Semaphore::new(MAX_PENDING_HTTP3_REQUEST_HEADERS));
     let mut accepting_requests = true;
 
     loop {
@@ -434,7 +440,7 @@ async fn serve_connection(
             accepted = connection.accept(), if accepting_requests => {
                 match accepted.context("HTTP/3 request accept failed")? {
                     Some(resolver) => {
-                        let permit = match Arc::clone(&pending_request_slots).try_acquire_owned() {
+                        let permit = match Arc::clone(&pending_header_slots).try_acquire_owned() {
                             Ok(permit) => permit,
                             Err(_) => {
                                 // Abandon an unclaimed stream rather than
