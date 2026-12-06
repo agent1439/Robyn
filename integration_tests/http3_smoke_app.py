@@ -1,10 +1,14 @@
 """Minimal Robyn application used by the native HTTP/3 integration test."""
 
 import os
+import sys
+import sysconfig
+import threading
 
 from robyn import Robyn, StreamingResponse, WebTransportSession
 
 app = Robyn(__file__)
+parallel_handler_barrier = threading.Barrier(2, timeout=10)
 
 
 @app.get("/sync")
@@ -15,6 +19,18 @@ def sync_route():
 @app.get("/async")
 async def async_route():
     return {"protocol": "HTTP/3", "kind": "async"}
+
+
+@app.get("/parallel-sync")
+def parallel_sync_route():
+    # The test sends this request on two separate QUIC connections. Both
+    # synchronous Python handlers must occupy native worker threads together.
+    parallel_handler_barrier.wait()
+    return {
+        "thread_id": threading.get_ident(),
+        "gil_disabled_build": sysconfig.get_config_var("Py_GIL_DISABLED") == 1,
+        "gil_enabled": sys._is_gil_enabled() if hasattr(sys, "_is_gil_enabled") else None,
+    }
 
 
 @app.post("/echo")
