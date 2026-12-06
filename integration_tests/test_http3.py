@@ -14,6 +14,7 @@ import socket
 import ssl
 import subprocess
 import sys
+import sysconfig
 import tempfile
 import time
 import urllib.request
@@ -281,6 +282,7 @@ async def _exercise_http3(port: int):
                     content_type=b"multipart/form-data; boundary=RobynBoundary",
                 ),
                 client.request(port, "/stream"),
+                client.request(port, "/parallel-sync"),
                 client.exercise_webtransport(port, "/transport"),
             )
 
@@ -288,12 +290,15 @@ async def _exercise_http3(port: int):
     # well as HTTP/3 stream multiplexing within each connection.
     first, second = await asyncio.gather(exercise_connection(), exercise_connection())
 
+    parallel_thread_ids = []
     for responses in (first, second):
         sync_status, sync_body = responses[0]
         async_status, async_body = responses[1]
         echo_status, echo_body = responses[2]
         multipart_status, multipart_response = responses[3]
         stream_status, stream_body = responses[4]
+        parallel_status, parallel_body = responses[5]
+        parallel_info = json.loads(parallel_body)
 
         assert sync_status == 200
         assert json.loads(sync_body) == {"protocol": "HTTP/3", "kind": "sync"}
@@ -311,7 +316,17 @@ async def _exercise_http3(port: int):
         }
         assert stream_status == 200
         assert stream_body == b"robyn-http3-stream"
-        assert responses[5] is None
+        assert parallel_status == 200
+        assert parallel_info["thread_id"] > 0
+        if sysconfig.get_config_var("Py_GIL_DISABLED") == 1:
+            assert parallel_info["gil_disabled_build"] is True
+            assert parallel_info["gil_enabled"] is False
+        parallel_thread_ids.append(parallel_info["thread_id"])
+        assert responses[6] is None
+
+    # These two synchronous handlers must have occupied separate OS threads
+    # at the same time (they share a two-party barrier inside Python).
+    assert len(set(parallel_thread_ids)) == 2
 
 
 def test_native_http3_handles_multiplexed_requests_and_streaming():
