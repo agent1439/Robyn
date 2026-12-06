@@ -330,8 +330,6 @@ async def _exercise_http3(port: int):
 
 
 def test_native_http3_handles_multiplexed_requests_and_streaming():
-    pytest.importorskip("aioquic")
-
     repo_root = Path(__file__).resolve().parents[1]
     app_file = Path(__file__).with_name("http3_smoke_app.py")
     port = _free_tcp_udp_port()
@@ -376,7 +374,20 @@ def test_native_http3_handles_multiplexed_requests_and_streaming():
                     f"HTTP/3 test server did not start: {last_error}\n{log_file.read()}"
                 )
 
-            asyncio.run(_exercise_http3(port))
+            client_python = os.environ.get("ROBYN_HTTP3_CLIENT_PYTHON", sys.executable)
+            client = subprocess.run(
+                [client_python, str(Path(__file__).resolve()), "--client", str(port)],
+                cwd=str(repo_root),
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=90,
+            )
+            if client.returncode != 0:
+                raise AssertionError(
+                    "HTTP/3 client failed:\\n"
+                    f"stdout:\\n{client.stdout}\\nstderr:\\n{client.stderr}"
+                )
         finally:
             if process.poll() is None:
                 if os.name == "nt":
@@ -389,3 +400,7 @@ def test_native_http3_handles_multiplexed_requests_and_streaming():
                     process.kill()
                     process.wait(timeout=5)
             log_file.close()
+
+
+if __name__ == "__main__" and len(sys.argv) == 3 and sys.argv[1] == "--client":
+    asyncio.run(_exercise_http3(int(sys.argv[2])))
