@@ -332,6 +332,17 @@ async def _exercise_http3(port: int):
 
 
 def test_native_http3_handles_multiplexed_requests_and_streaming():
+    client_python = os.environ.get("ROBYN_HTTP3_CLIENT_PYTHON", sys.executable)
+    try:
+        subprocess.run(
+            [client_python, "-c", "import aioquic"],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    except (OSError, subprocess.CalledProcessError):
+        pytest.skip("aioquic is not installed in the selected HTTP/3 client interpreter")
+
     repo_root = Path(__file__).resolve().parents[1]
     app_file = Path(__file__).with_name("http3_smoke_app.py")
     port = _free_tcp_udp_port()
@@ -377,7 +388,6 @@ def test_native_http3_handles_multiplexed_requests_and_streaming():
                     f"HTTP/3 test server did not start: {last_error}\n{log_file.read()}"
                 )
 
-            client_python = os.environ.get("ROBYN_HTTP3_CLIENT_PYTHON", sys.executable)
             client = subprocess.run(
                 [client_python, str(Path(__file__).resolve()), "--client", str(port)],
                 cwd=str(repo_root),
