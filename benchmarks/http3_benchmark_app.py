@@ -19,6 +19,11 @@ HTTP3_WORKERS = max(1, int(os.getenv("ROBYN_BENCH_HTTP3_WORKERS", "2")))
 app = Robyn(__file__)
 
 
+@app.get("/ready", const=True)
+def ready_response():
+    return "ready"
+
+
 @app.get("/sync")
 def sync_response():
     return {"ok": True, "kind": "sync"}

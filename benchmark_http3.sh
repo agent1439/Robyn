@@ -83,7 +83,7 @@ import urllib.error
 import urllib.request
 
 port = int(sys.argv[1])
-url = f"http://127.0.0.1:{port}/sync"
+url = f"http://127.0.0.1:{port}/ready"
 deadline = time.monotonic() + 30
 last_error = None
 
