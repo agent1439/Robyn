@@ -14,7 +14,7 @@ use std::{
 
 use anyhow::{anyhow, Context, Result};
 use bytes::{Buf, Bytes};
-use h3_quinn::Connection as H3QuinnConnection;
+use h3_quinn::{BidiStream as H3BidiStream, Connection as H3QuinnConnection};
 use log::{error, warn};
 use pyo3::{prelude::*, types::PyBytes};
 use quinn::{crypto::rustls::QuicServerConfig, Endpoint, ServerConfig as QuinnServerConfig};
@@ -26,7 +26,6 @@ use crate::{
     server::dispatch_request,
     types::{
         cookie::Cookies,
-        function_info::FunctionInfo,
         headers::Headers,
         request::Request,
         response::{Response, ResponseType},
@@ -35,7 +34,6 @@ use crate::{
 };
 
 const ALPN_H3: &[u8] = b"h3";
-const DEFAULT_MAX_PAYLOAD_SIZE: usize = 1_000_000;
 
 /// Start the HTTP/3 listener in this process without blocking the Python event loop.
 #[allow(clippy::too_many_arguments)]
@@ -247,9 +245,11 @@ async fn serve_connection(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn handle_request<S>(
+type H3RequestStream = h3::server::RequestStream<H3BidiStream<Bytes>, Bytes>;
+
+async fn handle_request(
     request: http::Request<()>,
-    stream: &mut h3::server::RequestStream<S, Bytes>,
+    stream: &mut H3RequestStream,
     remote_address: SocketAddr,
     max_payload_size: usize,
     router: Arc<HttpRouter>,
@@ -258,12 +258,7 @@ async fn handle_request<S>(
     global_request_headers: Arc<Headers>,
     global_response_headers: Arc<Headers>,
     excluded_response_headers_paths: Option<Vec<String>>,
-) -> Result<()>
-where
-    S: h3::quic::BidiStream<Bytes> + Send,
-    <S as h3::quic::BidiStream<Bytes>>::SendStream: Send,
-    <S as h3::quic::BidiStream<Bytes>>::RecvStream: Send,
-{
+) -> Result<()> {
     let mut body = Vec::new();
     while let Some(mut chunk) = stream.recv_data().await.context("failed to read HTTP/3 request body")? {
         let bytes = chunk.copy_to_bytes(chunk.remaining());
@@ -333,15 +328,10 @@ where
     send_response(stream, response).await
 }
 
-async fn send_response<S>(
-    stream: &mut h3::server::RequestStream<S, Bytes>,
+async fn send_response(
+    stream: &mut H3RequestStream,
     response: ResponseType,
-) -> Result<()>
-where
-    S: h3::quic::BidiStream<Bytes> + Send,
-    <S as h3::quic::BidiStream<Bytes>>::SendStream: Send,
-    <S as h3::quic::BidiStream<Bytes>>::RecvStream: Send,
-{
+) -> Result<()> {
     match response {
         ResponseType::Standard(response) => {
             let wire_response = response_to_http3(

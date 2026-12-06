@@ -959,6 +959,10 @@ class Robyn(BaseRobyn):
         _check_port: bool = True,
         client_timeout: int = 30,
         keep_alive_timeout: int = 20,
+        http3: bool = False,
+        http3_port: int | None = None,
+        certfile: str | None = None,
+        keyfile: str | None = None,
     ):
         """
         Starts the server
@@ -968,6 +972,10 @@ class Robyn(BaseRobyn):
         :param _check_port bool: represents if the port should be checked if it is already in use
         :param client_timeout int: timeout for client connections in seconds (default: 30)
         :param keep_alive_timeout int: timeout for keep-alive connections in seconds (default: 20)
+        :param http3 bool: enable the native HTTP/3 + QUIC UDP listener (default: False)
+        :param http3_port int|None: UDP port for HTTP/3 (defaults to the TCP port)
+        :param certfile str|None: PEM TLS certificate chain for HTTP/3
+        :param keyfile str|None: PEM TLS private key for HTTP/3
         """
 
         host = os.getenv("ROBYN_HOST", host)
@@ -975,6 +983,11 @@ class Robyn(BaseRobyn):
         client_timeout = int(os.getenv("ROBYN_CLIENT_TIMEOUT", client_timeout))
         keep_alive_timeout = int(os.getenv("ROBYN_KEEP_ALIVE_TIMEOUT", keep_alive_timeout))
         open_browser = bool(os.getenv("ROBYN_BROWSER_OPEN", self.config.open_browser))
+
+        if http3 and (not certfile or not keyfile):
+            raise ValueError("HTTP/3 requires both certfile and keyfile (PEM TLS certificate and private key)")
+        if not http3 and (certfile or keyfile or http3_port is not None):
+            raise ValueError("certfile, keyfile, and http3_port require http3=True")
 
         if _check_port:
             while self.is_port_in_use(port):
@@ -991,6 +1004,8 @@ class Robyn(BaseRobyn):
 
         logger.info("Robyn version: %s", __version__)
         logger.info("Starting server at http://%s:%s", host, port)
+        if http3:
+            logger.info("Starting native HTTP/3 at https://%s:%s", host, http3_port or port)
 
         run_server(
             host,
@@ -1008,6 +1023,9 @@ class Robyn(BaseRobyn):
             open_browser,
             client_timeout,
             keep_alive_timeout,
+            http3_port if http3 else None,
+            certfile if http3 else None,
+            keyfile if http3 else None,
         )
 
 

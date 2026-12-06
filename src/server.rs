@@ -31,7 +31,7 @@ use actix_web::*;
 
 use log::error;
 use once_cell::sync::OnceCell;
-use pyo3::exceptions::PyValueError;
+use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::pycell::PyRef;
 use pyo3_async_runtimes::TaskLocals;
@@ -40,6 +40,7 @@ const MAX_PAYLOAD_SIZE: &str = "ROBYN_MAX_PAYLOAD_SIZE";
 const DEFAULT_MAX_PAYLOAD_SIZE: usize = 1_000_000; // 1Mb
 
 static STARTED: AtomicBool = AtomicBool::new(false);
+static HTTP3_STARTED: AtomicBool = AtomicBool::new(false);
 
 #[derive(Clone)]
 struct Directory {
@@ -318,6 +319,54 @@ impl Server {
             exit(0);
         }
         Ok(())
+    }
+
+    /// Starts the native HTTP/3 + QUIC listener in this process.
+    ///
+    /// The listener shares Robyn's routing, middleware, and Python handler
+    /// dispatcher with the TCP listener. HTTP/3 requires a TLS certificate
+    /// and private key because QUIC mandates TLS 1.3.
+    #[pyo3(signature = (host, port, certfile, keyfile, workers=1))]
+    pub fn start_http3(
+        &self,
+        host: String,
+        port: u16,
+        certfile: String,
+        keyfile: String,
+        workers: usize,
+    ) -> PyResult<()> {
+        if HTTP3_STARTED
+            .compare_exchange(false, true, SeqCst, Relaxed)
+            .is_err()
+        {
+            return Ok(());
+        }
+
+        let max_payload_size = env::var(MAX_PAYLOAD_SIZE)
+            .unwrap_or(DEFAULT_MAX_PAYLOAD_SIZE.to_string())
+            .trim()
+            .parse::<usize>()
+            .map_err(|error| {
+                PyValueError::new_err(format!(
+                    "Failed to parse environment variable {MAX_PAYLOAD_SIZE} - {error}"
+                ))
+            })?;
+
+        crate::http3::start(
+            host,
+            port,
+            certfile,
+            keyfile,
+            workers.max(1),
+            max_payload_size,
+            Arc::clone(&self.router),
+            Arc::clone(&self.const_router),
+            Arc::clone(&self.middleware_router),
+            Arc::clone(&self.global_request_headers),
+            Arc::clone(&self.global_response_headers),
+            self.excluded_response_headers_paths.clone(),
+        )
+        .map_err(|error| PyRuntimeError::new_err(format!("Failed to start HTTP/3: {error:#}")))
     }
 
     pub fn add_directory(
