@@ -102,7 +102,13 @@ def run_server(
         raise ValueError("Both certfile and keyfile must be supplied for HTTP/3")
 
     if certfile is not None and keyfile is not None:
-        server.start_http3(url, http3_port or port, certfile, keyfile, http3_workers or 1)
+        server.start_http3(
+            url,
+            http3_port or port,
+            certfile,
+            keyfile,
+            http3_workers if http3_workers is not None else workers,
+        )
 
     if open_browser:
         logger.info("Opening browser...")
