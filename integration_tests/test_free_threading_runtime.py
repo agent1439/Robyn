@@ -24,6 +24,9 @@ def _free_tcp_port() -> int:
 
 
 def test_sync_python_handlers_overlap_on_native_worker_threads():
+    import robyn  # noqa: F401
+
+    assert not sys._is_gil_enabled()
     port = _free_tcp_port()
     app_path = Path(__file__).with_name("free_threading_routes.py")
     env = os.environ.copy()
@@ -62,6 +65,7 @@ def test_sync_python_handlers_overlap_on_native_worker_threads():
         with ThreadPoolExecutor(max_workers=4) as executor:
             results = list(executor.map(lambda _: call_handler(), range(4)))
 
+        assert all(result["gil_enabled"] is False for result in results)
         assert all(result["peak_active_handlers"] == 4 for result in results)
         assert all(result["checksum"] > 0 for result in results)
     finally:
