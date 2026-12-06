@@ -5,7 +5,7 @@
 //! dispatcher used by the Actix HTTP/1.1 + HTTP/2 frontend.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs::File,
     io::BufReader,
     net::{IpAddr, SocketAddr, ToSocketAddrs},
@@ -48,6 +48,10 @@ use crate::{
 
 const ALPN_H3: &[u8] = b"h3";
 const MAX_HTTP3_HEADER_LIST_SIZE: u64 = 64 * 1024;
+const MAX_INITIAL_HTTP3_BODY_CAPACITY: usize = 64 * 1024;
+const HTTP3_REQUEST_HEADER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+const HTTP3_REQUEST_BODY_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+const HTTP3_REQUEST_BODY_TOTAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 const HTTP3_CONNECTION_QUEUE_CAPACITY: usize = 32;
 
 type Http3ConnectionWork = (quinn::Connection, OwnedSemaphorePermit);
@@ -455,7 +459,20 @@ async fn serve_connection(
                             }
                         };
                         pending_requests.spawn(async move {
-                            let result = resolver.resolve_request().await;
+                            // A peer may open a request stream and never finish
+                            // the header block. Bound resolver lifetime so it
+                            // cannot pin a global pending-header permit forever.
+                            let result = tokio::time::timeout(
+                                HTTP3_REQUEST_HEADER_TIMEOUT,
+                                resolver.resolve_request(),
+                            )
+                            .await
+                            .map_err(|_| anyhow!("timed out resolving HTTP/3 request headers"))
+                            .and_then(|result| {
+                                result.map_err(|error| {
+                                    anyhow!("failed to resolve HTTP/3 request headers: {error}")
+                                })
+                            });
                             (permit, result)
                         });
                     }
@@ -1028,18 +1045,26 @@ async fn handle_request(
         return Ok(());
     }
 
-    let body_capacity = request
-        .headers()
-        .get(http::header::CONTENT_LENGTH)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.parse::<usize>().ok())
-        .unwrap_or(0);
+    // Content-Length is controlled by the peer. Use it only as a modest
+    // allocation hint; a large declared size must not trigger a correspondingly
+    // large allocation before the client has sent any body bytes.
+    let body_capacity = initial_request_body_capacity(request.headers(), max_payload_size);
     let mut body = Vec::with_capacity(body_capacity);
-    while let Some(mut chunk) = stream
-        .recv_data()
+    let body_deadline = tokio::time::Instant::now() + HTTP3_REQUEST_BODY_TOTAL_TIMEOUT;
+    loop {
+        // An idle timeout alone permits a slowloris to send one byte just
+        // before every timeout indefinitely. Combine it with a total deadline.
+        let next_chunk = tokio::time::timeout_at(
+            body_deadline,
+            tokio::time::timeout(HTTP3_REQUEST_BODY_IDLE_TIMEOUT, stream.recv_data()),
+        )
         .await
-        .context("failed to read HTTP/3 request body")?
-    {
+        .context("HTTP/3 request body exceeded its total deadline")?
+        .context("timed out waiting for HTTP/3 request body data")?
+        .context("failed to read HTTP/3 request body")?;
+        let Some(mut chunk) = next_chunk else {
+            break;
+        };
         let bytes = chunk.copy_to_bytes(chunk.remaining());
         if body.len().saturating_add(bytes.len()) > max_payload_size {
             send_empty_http3_response(stream, http::StatusCode::PAYLOAD_TOO_LARGE).await?;
@@ -1160,6 +1185,17 @@ async fn handle_request(
 
 const MAX_MULTIPART_PARTS: usize = 1024;
 const MAX_MULTIPART_PART_HEADERS: usize = 16 * 1024;
+
+/// Keep attacker-controlled Content-Length from causing large eager allocations.
+fn initial_request_body_capacity(headers: &http::HeaderMap, max_payload_size: usize) -> usize {
+    headers
+        .get(http::header::CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(0)
+        .min(max_payload_size)
+        .min(MAX_INITIAL_HTTP3_BODY_CAPACITY)
+}
 
 /// Decode multipart/form-data in the same shape as Robyn's TCP adapter.
 /// The full body has already been bounded by max_payload_size before parsing.
@@ -1444,13 +1480,22 @@ async fn send_response(
                 })
                 .await?;
                 match next_chunk {
-                    Some((chunk, next_generator)) => {
+                    Ok(Some((chunk, next_generator))) => {
                         generator = next_generator;
                         if !chunk.is_empty() {
                             stream.send_data(Bytes::from(chunk)).await?;
                         }
                     }
-                    None => break,
+                    Ok(None) => break,
+                    Err(error) => {
+                        // The response headers may already be on the wire, so
+                        // a generator exception cannot be converted into a
+                        // normal 500. Reset the stream instead of silently
+                        // sending a successful-looking truncated response.
+                        warn!("HTTP/3 streaming response generator failed: {error}");
+                        stream.stop_stream(h3::error::Code::H3_INTERNAL_ERROR);
+                        return Ok(());
+                    }
                 }
             }
             stream.finish().await?;
@@ -1472,6 +1517,20 @@ fn response_to_http3(status: u16, headers: &Headers, cookies: &Cookies) -> http:
     };
     let mut builder = http::Response::builder().status(status);
 
+    // Connection is forbidden in HTTP/3. Also remove every field it nominates,
+    // as required for hop-by-hop fields, even if the Connection header itself
+    // is stripped. TE is request-only (and only permits "trailers").
+    let mut connection_tokens = HashSet::new();
+    if let Some(values) = headers.headers.get("connection") {
+        for value in values.iter() {
+            for token in value.split(',').map(str::trim).filter(|token| !token.is_empty()) {
+                if http::header::HeaderName::from_bytes(token.as_bytes()).is_ok() {
+                    connection_tokens.insert(token.to_ascii_lowercase());
+                }
+            }
+        }
+    }
+
     // Iterate the underlying multimap directly. `multi_items()` clones every
     // name/value into a temporary Vec for each response; avoid that allocation
     // and validate each header name only once, regardless of duplicate values.
@@ -1479,8 +1538,14 @@ fn response_to_http3(status: u16, headers: &Headers, cookies: &Cookies) -> http:
         let name = entry.key();
         if matches!(
             name.as_str(),
-            "connection" | "keep-alive" | "proxy-connection" | "transfer-encoding" | "upgrade"
-        ) {
+            "connection"
+                | "keep-alive"
+                | "proxy-connection"
+                | "transfer-encoding"
+                | "upgrade"
+                | "te"
+        ) || connection_tokens.contains(name)
+        {
             continue;
         }
         let Ok(header_name) = http::header::HeaderName::from_bytes(name.as_bytes()) else {
@@ -1503,25 +1568,24 @@ fn response_to_http3(status: u16, headers: &Headers, cookies: &Cookies) -> http:
     builder.body(()).unwrap_or_else(|_| http::Response::new(()))
 }
 
-fn next_python_chunk(generator: Py<PyAny>) -> Option<(Vec<u8>, Py<PyAny>)> {
+fn next_python_chunk(
+    generator: Py<PyAny>,
+) -> std::result::Result<Option<(Vec<u8>, Py<PyAny>)>, String> {
     Python::attach(|py| {
         let output = match generator.bind(py).call_method0("__next__") {
             Ok(output) => output,
-            Err(error) => {
-                if !error.is_instance_of::<pyo3::exceptions::PyStopIteration>(py) {
-                    error!("HTTP/3 streaming generator failed: {error}");
-                }
-                return None;
+            Err(error) if error.is_instance_of::<pyo3::exceptions::PyStopIteration>(py) => {
+                return Ok(None);
             }
+            Err(error) => return Err(error.to_string()),
         };
 
         if let Ok(bytes) = output.cast::<PyBytes>() {
-            Some((bytes.as_bytes().to_vec(), generator))
+            Ok(Some((bytes.as_bytes().to_vec(), generator)))
         } else if let Ok(text) = output.extract::<String>() {
-            Some((text.into_bytes(), generator))
+            Ok(Some((text.into_bytes(), generator)))
         } else {
-            warn!("HTTP/3 streaming generator yielded a value other than str or bytes");
-            None
+            Err("HTTP/3 streaming response generator yielded a value other than str or bytes".to_owned())
         }
     })
 }
@@ -1654,6 +1718,45 @@ mod tests {
 
         headers.insert(http::header::CONTENT_LENGTH, "invalid".parse().unwrap());
         assert!(!request_body_exceeds_limit(&headers, 1024));
+    }
+
+    #[test]
+    fn untrusted_content_length_does_not_control_large_initial_allocation() {
+        let mut headers = http::HeaderMap::new();
+        headers.insert(
+            http::header::CONTENT_LENGTH,
+            usize::MAX.to_string().parse().unwrap(),
+        );
+
+        assert_eq!(
+            initial_request_body_capacity(&headers, usize::MAX),
+            MAX_INITIAL_HTTP3_BODY_CAPACITY
+        );
+        assert_eq!(initial_request_body_capacity(&headers, 1024), 1024);
+
+        headers.insert(http::header::CONTENT_LENGTH, "invalid".parse().unwrap());
+        assert_eq!(initial_request_body_capacity(&headers, usize::MAX), 0);
+    }
+
+    #[test]
+    fn response_encoder_drops_te_and_connection_nominated_headers() {
+        let mut headers = Headers::new(None);
+        headers.set("connection".to_owned(), "x-hop, content-language".to_owned());
+        headers.set("x-hop".to_owned(), "must-not-be-forwarded".to_owned());
+        headers.set("content-language".to_owned(), "must-not-be-forwarded".to_owned());
+        headers.set("te".to_owned(), "trailers".to_owned());
+        headers.set("x-end-to-end".to_owned(), "kept".to_owned());
+
+        let response = response_to_http3(200, &headers, &Cookies::new());
+
+        assert!(response.headers().get("connection").is_none());
+        assert!(response.headers().get("x-hop").is_none());
+        assert!(response.headers().get("content-language").is_none());
+        assert!(response.headers().get("te").is_none());
+        assert_eq!(
+            response.headers().get("x-end-to-end").unwrap(),
+            "kept"
+        );
     }
 
     #[test]

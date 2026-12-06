@@ -141,7 +141,7 @@ pub(crate) struct PyFutureAwaitable {
     cancel_tx: Arc<Notify>,
     cancel_msg: OnceLock<Py<PyAny>>,
     py_block: atomic::AtomicBool,
-    ack: RwLock<Option<(Py<PyAny>, Py<pyo3::types::PyDict>)>>,
+    ack: RwLock<Vec<(Py<PyAny>, Py<pyo3::types::PyDict>)>>,
 }
 
 impl PyFutureAwaitable {
@@ -153,7 +153,7 @@ impl PyFutureAwaitable {
             cancel_tx: Arc::new(Notify::new()),
             cancel_msg: OnceLock::new(),
             py_block: true.into(),
-            ack: RwLock::new(None),
+            ack: RwLock::new(Vec::new()),
         }
     }
 
@@ -164,33 +164,37 @@ impl PyFutureAwaitable {
 
     pub(crate) fn set_result(pyself: Py<Self>, py: Python, result: FutureResultToPy) {
         let rself = pyself.get();
+        let converted = result.into_pyobject(py).map(Bound::unbind);
 
-        _ = rself
-            .result
-            .set(result.into_pyobject(py).map(Bound::unbind));
-        if rself
-            .state
-            .compare_exchange(
-                PyFutureAwaitableState::Pending as u8,
-                PyFutureAwaitableState::Completed as u8,
-                atomic::Ordering::Release,
-                atomic::Ordering::Relaxed,
-            )
-            .is_err()
-        {
-            pyself.drop_ref(py);
-            return;
-        }
+        // Callback registration, cancellation and completion must share this
+        // lock. Otherwise completion can observe an empty callback list just
+        // before a concurrent add_done_callback stores a callback, leaving an
+        // asyncio Task suspended forever (a real free-threaded lost wake-up).
+        let callbacks = {
+            let mut ack = rself.ack.write().unwrap();
+            if rself.state.load(atomic::Ordering::Acquire)
+                != PyFutureAwaitableState::Pending as u8
+            {
+                drop(ack);
+                pyself.drop_ref(py);
+                return;
+            }
 
-        {
-            let ack = rself.ack.read().unwrap();
-            if let Some((cb, ctx)) = &*ack {
-                _ = rself.event_loop.clone_ref(py).call_method(
-                    py,
-                    pyo3::intern!(py, "call_soon_threadsafe"),
-                    (cb, pyself.clone_ref(py)),
-                    Some(ctx.bind(py)),
-                );
+            _ = rself.result.set(converted);
+            rself
+                .state
+                .store(PyFutureAwaitableState::Completed as u8, atomic::Ordering::Release);
+            std::mem::take(&mut *ack)
+        };
+
+        for (callback, context) in callbacks {
+            if let Err(error) = rself.event_loop.clone_ref(py).call_method(
+                py,
+                pyo3::intern!(py, "call_soon_threadsafe"),
+                (callback, pyself.clone_ref(py)),
+                Some(context.bind(py)),
+            ) {
+                log::error!("Failed to schedule Python future callback: {error}");
             }
         }
         pyself.drop_ref(py);
@@ -235,9 +239,9 @@ impl PyFutureAwaitable {
         self.event_loop.clone_ref(py)
     }
 
-    /// Single-callback optimization: only the most recent callback is stored.
-    /// This is intentional — this type is internal to the robyn runtime and in
-    /// practice asyncio registers at most one done-callback per future.
+    /// Match asyncio Future semantics: retain every registered callback and
+    /// the Context captured when it was registered. The lock serializes
+    /// callback registration/removal with completion and cancellation.
     #[pyo3(signature = (cb, context=None))]
     fn add_done_callback(
         pyself: PyRef<'_, Self>,
@@ -245,75 +249,79 @@ impl PyFutureAwaitable {
         context: Option<Py<PyAny>>,
     ) -> PyResult<()> {
         let py = pyself.py();
+        let callback_context = match context {
+            Some(context) => context,
+            None => py
+                .import("contextvars")?
+                .call_method0("copy_context")?
+                .unbind(),
+        };
         let kwctx = pyo3::types::PyDict::new(py);
-        kwctx.set_item(pyo3::intern!(py, "context"), context)?;
+        kwctx.set_item(pyo3::intern!(py, "context"), callback_context)?;
 
-        let state = pyself.state.load(atomic::Ordering::Acquire);
-        if state == PyFutureAwaitableState::Pending as u8 {
-            let mut ack = pyself.ack.write().unwrap();
-            *ack = Some((cb, kwctx.unbind()));
-        } else {
-            let event_loop = pyself.event_loop.clone_ref(py);
-            event_loop.call_method(
-                py,
-                pyo3::intern!(py, "call_soon"),
-                (cb, pyself),
-                Some(&kwctx),
-            )?;
+        let mut ack = pyself.ack.write().unwrap();
+        if pyself.state.load(atomic::Ordering::Acquire)
+            == PyFutureAwaitableState::Pending as u8
+        {
+            ack.push((cb, kwctx.unbind()));
+            return Ok(());
         }
+        drop(ack);
 
+        // A completion can race with registration. A completed awaitable must
+        // schedule the callback immediately instead of retaining an unwakeable
+        // callback in its now-unused list.
+        pyself.event_loop.call_method(
+            py,
+            pyo3::intern!(py, "call_soon_threadsafe"),
+            (cb, pyself),
+            Some(&kwctx),
+        )?;
         Ok(())
     }
 
-    /// Clears the single stored callback (see `add_done_callback`).
-    /// The `cb` argument is accepted for asyncio protocol compatibility but
-    /// is not used for matching — the sole stored callback is always removed.
+    /// Remove all registrations of this exact callback object, as asyncio does.
     #[allow(unused)]
-    fn remove_done_callback(&self, cb: Py<PyAny>) -> i32 {
+    fn remove_done_callback(&self, py: Python, cb: Py<PyAny>) -> i32 {
         let mut ack = self.ack.write().unwrap();
-        if ack.is_some() {
-            *ack = None;
-            1
-        } else {
-            0
-        }
+        let previous_len = ack.len();
+        let callback_ptr = cb.bind(py).as_ptr();
+        ack.retain(|(registered, _)| registered.bind(py).as_ptr() != callback_ptr);
+        (previous_len - ack.len()).min(i32::MAX as usize) as i32
     }
 
     #[allow(unused)]
     #[pyo3(signature = (msg=None))]
     fn cancel(pyself: PyRef<'_, Self>, msg: Option<Py<PyAny>>) -> bool {
-        if pyself
-            .state
-            .compare_exchange(
-                PyFutureAwaitableState::Pending as u8,
-                PyFutureAwaitableState::Cancelled as u8,
-                atomic::Ordering::Release,
-                atomic::Ordering::Relaxed,
-            )
-            .is_err()
-        {
-            return false;
-        }
+        let py = pyself.py();
+        let callbacks = {
+            let mut ack = pyself.ack.write().unwrap();
+            if pyself.state.load(atomic::Ordering::Acquire)
+                != PyFutureAwaitableState::Pending as u8
+            {
+                return false;
+            }
 
-        if let Some(cancel_msg) = msg {
-            _ = pyself.cancel_msg.set(cancel_msg);
-        }
+            if let Some(cancel_msg) = msg {
+                _ = pyself.cancel_msg.set(cancel_msg);
+            }
+            pyself
+                .state
+                .store(PyFutureAwaitableState::Cancelled as u8, atomic::Ordering::Release);
+            std::mem::take(&mut *ack)
+        };
+
         pyself.cancel_tx.notify_one();
 
-        let ack = pyself.ack.read().unwrap();
-        if let Some((cb, ctx)) = &*ack {
-            let py = pyself.py();
-            let event_loop = pyself.event_loop.clone_ref(py);
-            let cb = cb.clone_ref(py);
-            let ctx = ctx.clone_ref(py);
-            drop(ack);
-
-            let _ = event_loop.call_method(
+        for (callback, context) in callbacks {
+            if let Err(error) = pyself.event_loop.clone_ref(py).call_method(
                 py,
-                pyo3::intern!(py, "call_soon"),
-                (cb, pyself),
-                Some(ctx.bind(py)),
-            );
+                pyo3::intern!(py, "call_soon_threadsafe"),
+                (callback, pyself),
+                Some(context.bind(py)),
+            ) {
+                log::error!("Failed to schedule cancelled Python future callback: {error}");
+            }
         }
 
         true

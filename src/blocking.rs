@@ -82,14 +82,11 @@ impl BlockingRunnerMono {
 }
 
 pub(crate) struct BlockingRunnerPool {
-    birth: time::Instant,
     queue: channel::Sender<BlockingTask>,
     tq: channel::Receiver<BlockingTask>,
     threads: Arc<atomic::AtomicUsize>,
     tmax: usize,
     idle_timeout: time::Duration,
-    spawning: atomic::AtomicBool,
-    spawn_tick: atomic::AtomicU64,
 }
 
 impl BlockingRunnerPool {
@@ -98,11 +95,9 @@ impl BlockingRunnerPool {
         let ret = Self {
             queue: qtx,
             tq: qrx.clone(),
+            // Reserve the first slot before the base worker is scheduled.
             threads: Arc::new(1.into()),
             tmax: max_threads,
-            birth: time::Instant::now(),
-            spawning: false.into(),
-            spawn_tick: 0.into(),
             idle_timeout: time::Duration::from_secs(idle_timeout),
         };
 
@@ -114,17 +109,15 @@ impl BlockingRunnerPool {
 
     #[inline(always)]
     fn spawn_thread(&self) {
-        let tick = self.birth.elapsed().as_micros() as u64;
-        if tick - self.spawn_tick.load(atomic::Ordering::Relaxed) < 350 {
-            return;
-        }
+        // Reserve capacity before asking the OS to schedule a new thread.
+        // Incrementing inside the new thread lets concurrent submitters all
+        // observe a stale worker count and exceed the configured tmax.
         if self
-            .spawning
-            .compare_exchange(
-                false,
-                true,
+            .threads
+            .fetch_update(
+                atomic::Ordering::AcqRel,
                 atomic::Ordering::Relaxed,
-                atomic::Ordering::Relaxed,
+                |current| (current < self.tmax).then_some(current + 1),
             )
             .is_err()
         {
@@ -132,19 +125,19 @@ impl BlockingRunnerPool {
         }
 
         let queue = self.tq.clone();
-        let tcount = self.threads.clone();
+        let thread_count = Arc::clone(&self.threads);
         let timeout = self.idle_timeout;
-        thread::spawn(move || {
-            tcount.fetch_add(1, atomic::Ordering::Release);
-            blocking_worker_idle(queue, timeout);
-            tcount.fetch_sub(1, atomic::Ordering::Release);
-        });
-
-        self.spawn_tick.store(
-            self.birth.elapsed().as_micros() as u64,
-            atomic::Ordering::Relaxed,
-        );
-        self.spawning.store(false, atomic::Ordering::Relaxed);
+        if let Err(error) = thread::Builder::new()
+            .name("robyn-python-worker".to_owned())
+            .spawn(move || {
+                blocking_worker_idle(queue, timeout);
+                thread_count.fetch_sub(1, atomic::Ordering::AcqRel);
+            })
+        {
+            // Release the reserved slot if the OS could not create the worker.
+            self.threads.fetch_sub(1, atomic::Ordering::AcqRel);
+            log::error!("Failed to spawn Python worker thread: {error}");
+        }
     }
 
     #[inline]
@@ -153,7 +146,7 @@ impl BlockingRunnerPool {
         T: FnOnce(Python) + Send + 'static,
     {
         self.queue.send(BlockingTask::new(task))?;
-        if self.queue.len() > 1 && self.threads.load(atomic::Ordering::Acquire) < self.tmax {
+        if self.queue.len() > 1 {
             self.spawn_thread();
         }
         Ok(())
