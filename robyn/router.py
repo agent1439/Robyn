@@ -134,9 +134,12 @@ class Router(BaseRouter):
             response: Response = Response(
                 status_code=res.status_code,
                 headers=res.headers,
-                description=res.file_path,
+                description="",
             )
-            response.file_path = res.file_path
+            # Use the native setter: it reads the file into the response body
+            # and records the source path for introspection. Assigning the
+            # read-only file_path property bypasses this conversion.
+            response.set_file_path(res.file_path)
             return response
 
         if isinstance(res, tuple):
