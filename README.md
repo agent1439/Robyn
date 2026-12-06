@@ -82,7 +82,7 @@ app.start(
 )
 ```
 
-Allow inbound UDP traffic on the HTTP/3 port in your firewall. Set `http3_port` to use a different UDP port. The HTTP/3 listener shares Robyn's route and middleware dispatcher with the TCP listener. Its Tokio worker pool defaults to one thread; increase `http3_workers` separately from TCP's `workers` setting when QUIC-side Python handler concurrency needs more CPU capacity.
+Allow inbound UDP traffic on the HTTP/3 port in your firewall. Set `http3_port` to use a different UDP port. The HTTP/3 listener shares Robyn's route and middleware dispatcher with the TCP listener. Its Tokio worker pool defaults to the TCP `workers` setting; pass `http3_workers` to override it independently when tuning QUIC-side concurrency.
 
 WebTransport is exposed through a CONNECT route. It uses HTTP/3 extended CONNECT, QUIC bidirectional/unidirectional streams, and unreliable QUIC datagrams:
 
@@ -128,7 +128,25 @@ cargo install oha --features http3
 bash benchmark_http3.sh
 ```
 
-The script generates a temporary self-signed certificate and prints whether the interpreter has `Py_GIL_DISABLED` enabled. It reports request throughput and latency for the three route types; it does not assert which protocol is faster. To keep the load generator from competing with the server for CPU, run `oha` from a separate machine when measuring server efficiency.
+The script generates a temporary self-signed certificate and prints whether the interpreter has `Py_GIL_DISABLED` enabled. It runs both the server and load generator locally, so it is useful for a repeatable relative comparison but not a clean measure of server CPU efficiency. For server-isolated measurements, start the benchmark app on the target server with a certificate you control:
+
+```bash
+ROBYN_BENCH_HOST=0.0.0.0 \
+ROBYN_BENCH_PORT=18443 \
+ROBYN_BENCH_CERTFILE=/path/to/fullchain.pem \
+ROBYN_BENCH_KEYFILE=/path/to/privkey.pem \
+ROBYN_BENCH_HTTP3_WORKERS=4 \
+python benchmarks/http3_benchmark_app.py --workers 4
+```
+
+From a separate load-generator machine, use the same request count and concurrency for both transports (replace `SERVER_IP`):
+
+```bash
+oha --no-tui -n 5000 -c 64 --http-version 1.1 http://SERVER_IP:18443/cpu
+oha --no-tui -n 5000 -c 64 --http-version 3 --insecure https://SERVER_IP:18443/cpu
+```
+
+Repeat for `/sync` and `/async`. The client requires an `oha` build with its HTTP/3 feature enabled.
 
 Tune the workload with environment variables:
 
