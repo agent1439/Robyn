@@ -25,11 +25,16 @@ async def async_route():
 
 
 @app.get("/parallel-sync")
-def parallel_sync_route():
-    # The test sends this request on two separate QUIC connections. Both
-    # synchronous Python handlers must occupy native worker threads together.
-    parallel_handler_barrier.wait()
+def parallel_sync_route(request):
+    # The aioquic client opens two request streams on one QUIC connection.
+    # Both synchronous Python handlers must reach this barrier simultaneously.
+    group = request.query_params.get("group")
+    barrier = parallel_handler_barriers.get(group)
+    if barrier is None:
+        return {"error": "unknown concurrency group"}
+    barrier.wait()
     return {
+        "group": group,
         "thread_id": threading.get_ident(),
         "gil_disabled_build": sysconfig.get_config_var("Py_GIL_DISABLED") == 1,
         "gil_enabled": sys._is_gil_enabled() if hasattr(sys, "_is_gil_enabled") else None,
