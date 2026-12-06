@@ -11,7 +11,7 @@ use bytes::Bytes;
 use h3_quinn::{RecvStream as QuicRecvStream, SendStream as QuicSendStream};
 use h3_webtransport::stream::{RecvStream, SendStream};
 use pyo3::{
-    exceptions::{PyIOError, PyRuntimeError},
+    exceptions::{PyIOError, PyRuntimeError, PyValueError},
     prelude::*,
     types::PyBytes,
 };
@@ -25,6 +25,18 @@ pub(crate) type WebTransportSend = SendStream<QuicSendStream<Bytes>, Bytes>;
 
 const EVENT_BUFFER_CAPACITY: usize = 64;
 const MAX_READ_SIZE: usize = 1024 * 1024;
+// Avoid copying arbitrarily large unreliable payloads before Quinn applies its
+// negotiated path-MTU limit. Applications should use streams for larger data.
+const MAX_DATAGRAM_SIZE: usize = 64 * 1024;
+
+fn validate_datagram_size(payload_length: usize) -> PyResult<()> {
+    if payload_length > MAX_DATAGRAM_SIZE {
+        return Err(PyValueError::new_err(format!(
+            "WebTransport datagrams are limited to {MAX_DATAGRAM_SIZE} bytes; use a stream for larger payloads"
+        )));
+    }
+    Ok(())
+}
 
 /// Commands sent from a Python WebTransport session handle to its QUIC driver.
 pub(crate) enum WebTransportCommand {
@@ -84,6 +96,17 @@ impl PyWebTransportSession {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn webtransport_datagrams_are_bounded_before_copying() {
+        assert!(validate_datagram_size(MAX_DATAGRAM_SIZE).is_ok());
+        assert!(validate_datagram_size(MAX_DATAGRAM_SIZE + 1).is_err());
+    }
+}
+
 #[pymethods]
 impl PyWebTransportSession {
     /// Wait for the next client-initiated bidirectional stream.
@@ -139,6 +162,7 @@ impl PyWebTransportSession {
         py: Python<'py>,
         payload: &Bound<'py, PyBytes>,
     ) -> PyResult<Bound<'py, PyAny>> {
+        validate_datagram_size(payload.as_bytes().len())?;
         let command_tx = self.command_tx.clone();
         let payload = Bytes::copy_from_slice(payload.as_bytes());
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
