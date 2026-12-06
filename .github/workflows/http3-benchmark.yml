@@ -47,9 +47,16 @@ jobs:
 
       - name: Build and install Robyn
         run: |
+          # Maturin's develop command installs the native PyO3 extension into
+          # the Python package. Run it in an explicit venv, as the Nox CI does.
+          python -m venv .venv
+          source .venv/bin/activate
           python -m pip install --upgrade pip
-          python -m pip install .
-          python -c "import robyn; print('Robyn', robyn.__version__)"
+          python -m pip install "maturin>=1.15.0,<2.0"
+          python -m pip install -e .
+          maturin develop --release
+          python -c "import robyn; import robyn.robyn; print('Robyn', robyn.__version__)"
+          echo "$GITHUB_WORKSPACE/.venv/bin" >> "$GITHUB_PATH"
 
       - name: Run matched TCP and HTTP/3 benchmarks
         env:
