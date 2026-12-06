@@ -9,8 +9,9 @@ no pydantic imports at module scope.
 """
 
 import inspect
-import json
 from threading import Lock
+
+from robyn.jsonify import dumps
 from typing import Any, Optional, Tuple
 
 __all__ = [
@@ -180,7 +181,7 @@ def serialize_pydantic_response(res) -> Optional[str]:
     if isinstance(res, _BaseModel):
         return res.model_dump_json()
     if isinstance(res, list) and res and isinstance(res[0], _BaseModel):
-        return json.dumps([item.model_dump(mode="json") for item in res], ensure_ascii=False, separators=(",", ":"))
+        return dumps([item.model_dump(mode="json") for item in res])
     return None
 
 

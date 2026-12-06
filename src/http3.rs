@@ -411,19 +411,31 @@ async fn send_response(
                 return Ok(());
             }
 
-            let mut generator = response.content_generator;
-            loop {
-                let next = tokio::task::spawn_blocking(move || next_python_chunk(generator)).await?;
-                match next {
-                    Some((chunk, next_generator)) => {
-                        generator = next_generator;
-                        if !chunk.is_empty() {
-                            stream.send_data(Bytes::from(chunk)).await?;
+            // Run one blocking Python iterator producer per response, not
+            // one blocking-pool job per yielded chunk. A capacity-one channel
+            // provides backpressure and bounds buffered memory.
+            let (chunk_tx, mut chunk_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(1);
+            let producer = tokio::task::spawn_blocking(move || {
+                let mut generator = response.content_generator;
+                loop {
+                    match next_python_chunk(generator) {
+                        Some((chunk, next_generator)) => {
+                            generator = next_generator;
+                            if chunk_tx.blocking_send(chunk).is_err() {
+                                break;
+                            }
                         }
+                        None => break,
                     }
-                    None => break,
+                }
+            });
+
+            while let Some(chunk) = chunk_rx.recv().await {
+                if !chunk.is_empty() {
+                    stream.send_data(Bytes::from(chunk)).await?;
                 }
             }
+            producer.await?;
             stream.finish().await?;
         }
     }
