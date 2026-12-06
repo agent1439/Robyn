@@ -1442,31 +1442,25 @@ async fn send_response(
                 return Ok(());
             }
 
-            // Run one blocking Python iterator producer per response, not
-            // one blocking-pool job per yielded chunk. A capacity-one channel
-            // provides backpressure and bounds buffered memory.
-            let (chunk_tx, mut chunk_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(1);
-            let producer = tokio::task::spawn_blocking(move || {
-                let mut generator = response.content_generator;
-                loop {
-                    match next_python_chunk(generator) {
-                        Some((chunk, next_generator)) => {
-                            generator = next_generator;
-                            if chunk_tx.blocking_send(chunk).is_err() {
-                                break;
-                            }
+            // Advance the Python generator on Tokio's bounded blocking pool,
+            // then release that thread while QUIC sends the chunk. A slow client
+            // must not pin a blocking thread and starve synchronous Python handlers.
+            let mut generator = response.content_generator;
+            loop {
+                let next_chunk = tokio::task::spawn_blocking(move || {
+                    next_python_chunk(generator)
+                })
+                .await?;
+                match next_chunk {
+                    Some((chunk, next_generator)) => {
+                        generator = next_generator;
+                        if !chunk.is_empty() {
+                            stream.send_data(Bytes::from(chunk)).await?;
                         }
-                        None => break,
                     }
-                }
-            });
-
-            while let Some(chunk) = chunk_rx.recv().await {
-                if !chunk.is_empty() {
-                    stream.send_data(Bytes::from(chunk)).await?;
+                    None => break,
                 }
             }
-            producer.await?;
             stream.finish().await?;
         }
     }
