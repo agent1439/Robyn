@@ -225,6 +225,7 @@ async fn serve(
         let excluded_response_headers_paths = excluded_response_headers_paths.clone();
         let request_slots = Arc::clone(&request_slots);
         let webtransport_slots = Arc::clone(&webtransport_slots);
+        let task_locals = Arc::clone(&task_locals);
 
         tokio::spawn(async move {
             let _connection_permit = connection_permit;
@@ -245,7 +246,7 @@ async fn serve(
                 global_request_headers,
                 global_response_headers,
                 excluded_response_headers_paths,
-                Arc::clone(&task_locals),
+                task_locals,
                 request_slots,
                 webtransport_slots,
             )
@@ -527,6 +528,7 @@ async fn serve_connection(
                         router,
                         const_router,
                         middleware_router,
+                        global_request_headers,
                         global_response_headers,
                         excluded_response_headers_paths,
                         Arc::clone(&task_locals),
@@ -638,6 +640,7 @@ async fn serve_webtransport_session(
     router: Arc<HttpRouter>,
     const_router: Arc<ConstRouter>,
     middleware_router: Arc<MiddlewareRouter>,
+    global_request_headers: Arc<Headers>,
     global_response_headers: Arc<Headers>,
     excluded_response_headers_paths: Option<Vec<String>>,
     task_locals: Arc<TaskLocals>,
@@ -819,7 +822,7 @@ async fn serve_webtransport_session(
             }
             datagram = datagram_reader.read_datagram() => {
                 match datagram {
-                    Ok(datagram) if datagram.stream_id() == session_id => {
+                    Ok(datagram) if datagram.stream_id() == session_id.into() => {
                         if channels.datagram_tx.try_send(datagram.into_payload()).is_err() {
                             warn!("Dropping WebTransport datagram: handler event queue is full");
                         }
@@ -974,6 +977,7 @@ async fn handle_request(
     // The QUIC runtime uses different Tokio workers from Robyn's TCP server.
     // Carry the Python asyncio loop and context explicitly into each HTTP/3
     // request so sync/async handlers and ContextVars behave identically.
+    let is_head_request = http_method == HttpMethod::HEAD;
     let locals = Python::attach(|py| task_locals.clone_ref(py));
     let response = pyo3_async_runtimes::tokio::scope_local(
         locals,
@@ -990,7 +994,7 @@ async fn handle_request(
     )
     .await;
 
-    send_response(stream, response, http_method == HttpMethod::HEAD).await
+    send_response(stream, response, is_head_request).await
 }
 
 fn response_body_forbidden(status: u16, head_request: bool) -> bool {
