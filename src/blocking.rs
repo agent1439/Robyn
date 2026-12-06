@@ -112,15 +112,7 @@ impl BlockingRunnerPool {
         // Reserve capacity before asking the OS to schedule a new thread.
         // Incrementing inside the new thread lets concurrent submitters all
         // observe a stale worker count and exceed the configured tmax.
-        if self
-            .threads
-            .fetch_update(
-                atomic::Ordering::AcqRel,
-                atomic::Ordering::Relaxed,
-                |current| (current < self.tmax).then_some(current + 1),
-            )
-            .is_err()
-        {
+        if !reserve_worker_slot(&self.threads, self.tmax) {
             return;
         }
 
@@ -153,6 +145,16 @@ impl BlockingRunnerPool {
     }
 }
 
+fn reserve_worker_slot(threads: &atomic::AtomicUsize, maximum: usize) -> bool {
+    threads
+        .fetch_update(
+            atomic::Ordering::AcqRel,
+            atomic::Ordering::Relaxed,
+            |current| (current < maximum).then_some(current + 1),
+        )
+        .is_ok()
+}
+
 fn blocking_worker(queue: channel::Receiver<BlockingTask>) {
     Python::attach(|py| {
         while let Ok(task) = py.detach(|| queue.recv()) {
@@ -167,4 +169,35 @@ fn blocking_worker_idle(queue: channel::Receiver<BlockingTask>, timeout: time::D
             task.run(py);
         }
     });
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn concurrent_worker_reservations_never_exceed_the_configured_limit() {
+        let threads = Arc::new(atomic::AtomicUsize::new(1));
+        let maximum = 4;
+        let handles: Vec<_> = (0..64)
+            .map(|_| {
+                let threads = Arc::clone(&threads);
+                std::thread::spawn(move || reserve_worker_slot(&threads, maximum))
+            })
+            .collect();
+
+        let reserved = handles
+            .into_iter()
+            .map(|handle| handle.join().unwrap())
+            .filter(|was_reserved| *was_reserved)
+            .count();
+
+        assert_eq!(reserved, maximum - 1);
+        assert_eq!(threads.load(atomic::Ordering::Acquire), maximum);
+
+        threads.fetch_sub(1, atomic::Ordering::AcqRel);
+        assert!(reserve_worker_slot(&threads, maximum));
+        assert_eq!(threads.load(atomic::Ordering::Acquire), maximum);
+    }
 }

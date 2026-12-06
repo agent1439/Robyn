@@ -103,4 +103,5 @@ jobs:
         env:
           ROBYN_HTTP3_EXPECT_FREE_THREADED: "1"
         run: |
+          python -m pytest -q unit_tests/test_free_threading.py integration_tests/test_free_threading_runtime.py
           "${ROBYN_HTTP3_CLIENT_PYTHON}" -m pytest -q integration_tests/test_http3.py::test_native_http3_handles_multiplexed_requests_and_streaming
