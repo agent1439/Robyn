@@ -24,6 +24,7 @@ on:
       - "Cargo.toml"
       - "Cargo.lock"
       - ".github/workflows/python-CI.yml"
+  workflow_dispatch:
 
 name: Python Continuous integration
 

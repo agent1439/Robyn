@@ -195,7 +195,8 @@ If you still need help to get started, feel free to reach out on our [community 
 #### Prerequisites
 
 Before starting, ensure you have the following installed:
-- Python >= 3.10, <= 3.14
+- Python >= 3.10 (including CPython 3.15)
+- Free-threaded CPython 3.15.2t is an experimental target on the working branch
 - Rust (latest stable)
 - C compiler (gcc/clang)
 
