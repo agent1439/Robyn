@@ -313,8 +313,8 @@ impl Server {
                                         if let Some(cached) = const_router
                                             .get_cached_route(&http_method, req.uri().path())
                                         {
-                                            if let Some(ref excluded) =
-                                                *response_headers_exclude_paths.get_ref()
+                                            if let Some(excluded) =
+                                                response_headers_exclude_paths.get_ref().as_ref()
                                             {
                                                 if excluded.contains(&req.uri().path().to_owned()) {
                                                     return cached

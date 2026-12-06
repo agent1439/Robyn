@@ -51,8 +51,7 @@ const MAX_HTTP3_HEADER_LIST_SIZE: u64 = 64 * 1024;
 const MAX_INITIAL_HTTP3_BODY_CAPACITY: usize = 64 * 1024;
 const HTTP3_REQUEST_HEADER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 const HTTP3_REQUEST_BODY_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
-const HTTP3_REQUEST_BODY_TOTAL_TIMEOUT: std::time::Duration =
-    std::time::Duration::from_secs(120);
+const HTTP3_REQUEST_BODY_TOTAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 const HTTP3_CONNECTION_QUEUE_CAPACITY: usize = 32;
 
 type Http3ConnectionWork = (quinn::Connection, OwnedSemaphorePermit);
@@ -1558,10 +1557,8 @@ async fn send_response(
             // must not pin a blocking thread and starve synchronous Python handlers.
             let mut generator = response.content_generator;
             loop {
-                let next_chunk = tokio::task::spawn_blocking(move || {
-                    next_python_chunk(generator)
-                })
-                .await?;
+                let next_chunk =
+                    tokio::task::spawn_blocking(move || next_python_chunk(generator)).await?;
                 match next_chunk {
                     Ok(Some((chunk, next_generator))) => {
                         generator = next_generator;

@@ -171,7 +171,6 @@ fn blocking_worker_idle(queue: channel::Receiver<BlockingTask>, timeout: time::D
     });
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;

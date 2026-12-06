@@ -270,8 +270,11 @@ impl PyFutureAwaitable {
         // schedule the callback immediately instead of retaining an unwakeable
         // callback in its now-unused list.
         let event_loop = pyself.event_loop.clone_ref(py);
-        let future: Py<PyAny> =
-            unsafe { Bound::from_borrowed_ptr(py, pyself.as_ptr()).into_any().unbind() };
+        let future: Py<PyAny> = unsafe {
+            Bound::from_borrowed_ptr(py, pyself.as_ptr())
+                .into_any()
+                .unbind()
+        };
         event_loop.call_method(
             py,
             pyo3::intern!(py, "call_soon_threadsafe"),
@@ -315,8 +318,11 @@ impl PyFutureAwaitable {
         pyself.cancel_tx.notify_one();
 
         let event_loop = pyself.event_loop.clone_ref(py);
-        let future: Py<PyAny> =
-            unsafe { Bound::from_borrowed_ptr(py, pyself.as_ptr()).into_any().unbind() };
+        let future: Py<PyAny> = unsafe {
+            Bound::from_borrowed_ptr(py, pyself.as_ptr())
+                .into_any()
+                .unbind()
+        };
         for (callback, context) in callbacks {
             if let Err(error) = event_loop.call_method(
                 py,
