@@ -1403,7 +1403,7 @@ async fn send_cached_response(
         if http::header::HeaderName::from_bytes(name.as_bytes()).is_ok()
             && http::header::HeaderValue::from_str(value).is_ok()
         {
-            builder = builder.header(name, value);
+            builder = builder.header(name.as_str(), value.as_str());
         }
     }
 
