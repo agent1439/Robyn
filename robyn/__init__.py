@@ -990,7 +990,7 @@ class Robyn(BaseRobyn):
         keep_alive_timeout: int = 20,
         http3: bool = False,
         http3_port: int | None = None,
-        http3_workers: int = 1,
+        http3_workers: int | None = None,
         certfile: str | None = None,
         keyfile: str | None = None,
     ):
@@ -1004,7 +1004,7 @@ class Robyn(BaseRobyn):
         :param keep_alive_timeout int: timeout for keep-alive connections in seconds (default: 20)
         :param http3 bool: enable the native HTTP/3 + QUIC UDP listener (default: False)
         :param http3_port int|None: UDP port for HTTP/3 (defaults to the TCP port)
-        :param http3_workers int: Tokio worker threads for HTTP/3 (default: 1)
+        :param http3_workers int|None: Tokio worker threads for HTTP/3 (defaults to the TCP workers setting)
         :param certfile str|None: PEM TLS certificate chain for HTTP/3
         :param keyfile str|None: PEM TLS private key for HTTP/3
         """
@@ -1019,11 +1019,16 @@ class Robyn(BaseRobyn):
             raise ValueError("HTTP/3 requires both certfile and keyfile (PEM TLS certificate and private key)")
         if not http3 and (certfile or keyfile or http3_port is not None):
             raise ValueError("certfile, keyfile, and http3_port require http3=True")
+        effective_http3_workers = self.config.workers if http3_workers is None else http3_workers
         if http3:
             udp_port = port if http3_port is None else http3_port
             if not isinstance(udp_port, int) or isinstance(udp_port, bool) or not 1 <= udp_port <= 65535:
                 raise ValueError("HTTP/3 UDP port must be an integer between 1 and 65535")
-            if not isinstance(http3_workers, int) or isinstance(http3_workers, bool) or http3_workers < 1:
+            if (
+                not isinstance(effective_http3_workers, int)
+                or isinstance(effective_http3_workers, bool)
+                or effective_http3_workers < 1
+            ):
                 raise ValueError("http3_workers must be an integer of at least 1")
 
         if _check_port:
@@ -1061,7 +1066,7 @@ class Robyn(BaseRobyn):
             client_timeout,
             keep_alive_timeout,
             http3_port if http3 else None,
-            http3_workers if http3 else None,
+            effective_http3_workers if http3 else None,
             certfile if http3 else None,
             keyfile if http3 else None,
         )
