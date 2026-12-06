@@ -611,6 +611,7 @@ async fn index(
         Arc::clone(middleware_router.get_ref()),
         Arc::clone(global_response_headers.get_ref()),
         excluded_response_headers_paths.get_ref().clone(),
+        false,
     )
     .await
 }
@@ -626,6 +627,7 @@ pub(crate) async fn dispatch_request(
     middleware_router: Arc<MiddlewareRouter>,
     global_response_headers: Arc<Headers>,
     excluded_response_headers_paths: Option<Vec<String>>,
+    offload_sync_python: bool,
 ) -> ResponseType {
     let route = format!("{}{}", http_method, request.url.path);
 
@@ -661,7 +663,7 @@ pub(crate) async fn dispatch_request(
             request.path_params = route_params;
         }
         for before_middleware in all_before {
-            request = match execute_middleware_function(&request, &before_middleware, ctx_ref).await
+            request = match execute_middleware_function(&request, &before_middleware, ctx_ref, offload_sync_python).await
             {
                 Ok(MiddlewareReturn::Request(r)) => r,
                 Ok(MiddlewareReturn::Response(r)) => {
@@ -701,7 +703,7 @@ pub(crate) async fn dispatch_request(
     } else if let Some((function, route_params)) = router.get_route(&http_method, &request.url.path)
     {
         request.path_params = route_params;
-        match execute_http_function(&request, &function, ctx_ref).await {
+        match execute_http_function(&request, &function, ctx_ref, offload_sync_python).await {
             Ok(r) => r,
             Err(e) => {
                 error!(
@@ -740,6 +742,7 @@ pub(crate) async fn dispatch_request(
                     &std_response,
                     &after_middleware,
                     ctx_ref,
+                    offload_sync_python,
                 )
                 .await
                 {

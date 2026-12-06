@@ -273,6 +273,7 @@ pub async fn execute_middleware_function<T>(
     input: &T,
     function: &FunctionInfo,
     context: Option<&Py<PyAny>>,
+    offload_sync: bool,
 ) -> Result<MiddlewareReturn>
 where
     T: Clone + for<'a, 'py> FromPyObject<'a, 'py> + for<'py> IntoPyObject<'py>,
@@ -290,15 +291,41 @@ where
         .await?;
 
         Python::attach(|py| -> Result<MiddlewareReturn> {
-            // Try response extraction first, then request
             match output.extract::<Response>(py) {
                 Ok(response) => Ok(MiddlewareReturn::Response(response)),
                 Err(_) => match output.extract::<Request>(py) {
                     Ok(request) => Ok(MiddlewareReturn::Request(request)),
-                    Err(e) => Err(e.into()),
+                    Err(error) => Err(error.into()),
                 },
             }
         })
+    } else if offload_sync {
+        let input = input.clone();
+        let function = function.clone();
+        let context = Python::attach(|py| context.map(|ctx| ctx.clone_ref(py)));
+
+        tokio::task::spawn_blocking(move || {
+            Python::attach(|py| -> Result<MiddlewareReturn> {
+                let output = match context.as_ref() {
+                    Some(ctx) => get_function_output_in_context(
+                        &function,
+                        py,
+                        ctx.bind(py),
+                        &input,
+                    )?,
+                    None => get_function_output(&function, py, &input)?,
+                };
+
+                match output.extract::<Response>() {
+                    Ok(response) => Ok(MiddlewareReturn::Response(response)),
+                    Err(_) => match output.extract::<Request>() {
+                        Ok(request) => Ok(MiddlewareReturn::Request(request)),
+                        Err(error) => Err(error.into()),
+                    },
+                }
+            })
+        })
+        .await?
     } else {
         Python::attach(|py| -> Result<MiddlewareReturn> {
             let output = match context {
@@ -310,7 +337,7 @@ where
                 Ok(response) => Ok(MiddlewareReturn::Response(response)),
                 Err(_) => match output.extract::<Request>() {
                     Ok(request) => Ok(MiddlewareReturn::Request(request)),
-                    Err(e) => Err(e.into()),
+                    Err(error) => Err(error.into()),
                 },
             }
         })
@@ -469,6 +496,7 @@ pub async fn execute_after_middleware_function(
     response: &Response,
     function: &FunctionInfo,
     context: Option<&Py<PyAny>>,
+    offload_sync: bool,
 ) -> Result<MiddlewareReturn> {
     if function.is_async {
         let output: Py<PyAny> = Python::attach(|py| -> PyResult<_> {
@@ -482,15 +510,48 @@ pub async fn execute_after_middleware_function(
         .await?;
 
         Python::attach(|py| -> Result<MiddlewareReturn> {
-            // Try response extraction first, then request
             match output.extract::<Response>(py) {
                 Ok(response) => Ok(MiddlewareReturn::Response(response)),
                 Err(_) => match output.extract::<Request>(py) {
                     Ok(request) => Ok(MiddlewareReturn::Request(request)),
-                    Err(e) => Err(e.into()),
+                    Err(error) => Err(error.into()),
                 },
             }
         })
+    } else if offload_sync {
+        let request = request.clone();
+        let response = response.clone();
+        let function = function.clone();
+        let context = Python::attach(|py| context.map(|ctx| ctx.clone_ref(py)));
+
+        tokio::task::spawn_blocking(move || {
+            Python::attach(|py| -> Result<MiddlewareReturn> {
+                let output = match context.as_ref() {
+                    Some(ctx) => get_function_output_with_two_args_in_context(
+                        &function,
+                        py,
+                        ctx.bind(py),
+                        &request,
+                        &response,
+                    )?,
+                    None => get_function_output_with_two_args(
+                        &function,
+                        py,
+                        &request,
+                        &response,
+                    )?,
+                };
+
+                match output.extract::<Response>() {
+                    Ok(response) => Ok(MiddlewareReturn::Response(response)),
+                    Err(_) => match output.extract::<Request>() {
+                        Ok(request) => Ok(MiddlewareReturn::Request(request)),
+                        Err(error) => Err(error.into()),
+                    },
+                }
+            })
+        })
+        .await?
     } else {
         Python::attach(|py| -> Result<MiddlewareReturn> {
             let output = match context {
@@ -508,7 +569,7 @@ pub async fn execute_after_middleware_function(
                 Ok(response) => Ok(MiddlewareReturn::Response(response)),
                 Err(_) => match output.extract::<Request>() {
                     Ok(request) => Ok(MiddlewareReturn::Request(request)),
-                    Err(e) => Err(e.into()),
+                    Err(error) => Err(error.into()),
                 },
             }
         })
@@ -520,6 +581,7 @@ pub async fn execute_http_function(
     request: &Request,
     function: &FunctionInfo,
     context: Option<&Py<PyAny>>,
+    offload_sync: bool,
 ) -> PyResult<ResponseType> {
     if function.is_async {
         let output = Python::attach(|py| -> PyResult<_> {
@@ -533,6 +595,31 @@ pub async fn execute_http_function(
         .await?;
 
         Python::attach(|py| extract_response_type(output, py))
+    } else if offload_sync {
+        let request = request.clone();
+        let function = function.clone();
+        let context = Python::attach(|py| context.map(|ctx| ctx.clone_ref(py)));
+
+        tokio::task::spawn_blocking(move || {
+            Python::attach(|py| -> PyResult<ResponseType> {
+                let output = match context.as_ref() {
+                    Some(ctx) => get_function_output_in_context(
+                        &function,
+                        py,
+                        ctx.bind(py),
+                        &request,
+                    )?,
+                    None => get_function_output(&function, py, &request)?,
+                };
+                extract_response_type_bound(output)
+            })
+        })
+        .await
+        .map_err(|error| {
+            pyo3::exceptions::PyRuntimeError::new_err(format!(
+                "Synchronous Python handler task failed: {error}"
+            ))
+        })?
     } else {
         Python::attach(|py| {
             let output = match context {

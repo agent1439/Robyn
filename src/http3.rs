@@ -649,6 +649,7 @@ async fn serve_webtransport_session(
             Arc::clone(&middleware_router),
             Arc::clone(&global_response_headers),
             excluded_response_headers_paths.clone(),
+            true,
         ),
     );
     tokio::pin!(handler_future);
@@ -964,6 +965,7 @@ async fn handle_request(
             middleware_router,
             global_response_headers,
             excluded_response_headers_paths,
+            true,
         ),
     )
     .await;
