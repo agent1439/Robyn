@@ -594,8 +594,8 @@ async fn serve_webtransport_session(
                             match resolver.resolve().await {
                                 Ok(AcceptedBi::BidiStream(id, stream)) if id == session_id => {
                                     let (send, recv) = h3::quic::BidiStream::split(stream);
-                                    if bidirectional_tx.try_send((send, recv)).is_err() {
-                                        warn!("Dropping WebTransport bidirectional stream: handler event queue is full");
+                                    if bidirectional_tx.send((send, recv)).await.is_err() {
+                                        warn!("WebTransport handler stopped accepting bidirectional streams");
                                     }
                                 }
                                 Ok(AcceptedBi::BidiStream(_, _)) => {
@@ -647,9 +647,16 @@ async fn serve_webtransport_session(
             accepted = session.accept_uni() => {
                 match accepted {
                     Ok(Some((id, stream))) if id == session_id => {
-                        if channels.unidirectional_tx.try_send(stream).is_err() {
-                            warn!("Dropping WebTransport unidirectional stream: handler event queue is full");
-                        }
+                        // Do not discard reliable streams when the Python
+                        // consumer is temporarily behind. The bounded queue
+                        // applies backpressure in a separate task so datagrams
+                        // and the session-control loop keep progressing.
+                        let unidirectional_tx = channels.unidirectional_tx.clone();
+                        tokio::spawn(async move {
+                            if unidirectional_tx.send(stream).await.is_err() {
+                                warn!("WebTransport handler stopped accepting unidirectional streams");
+                            }
+                        });
                     }
                     Ok(Some((_id, _stream))) => warn!("Ignoring WebTransport unidirectional stream for an unknown session id"),
                     Ok(None) => break,
