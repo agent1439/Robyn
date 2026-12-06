@@ -1,5 +1,5 @@
 export const description =
-  'Comprehensive guide to scaling Robyn applications from development to production, including multi-process configuration, load balancing, and deployment strategies.'
+  'Scale Robyn with a single-process multithreaded runtime, bounded workers, and horizontally replicated service instances.'
 
 # Scaling and Production Deployment
 
@@ -7,23 +7,26 @@ Robyn is designed to scale efficiently from development to production. This guid
 
 ## Understanding Robyn's Scaling Model
 
-### Multi-Process Architecture
+### One process, native worker threads
 
-Robyn uses a **shared-nothing multi-process model** optimized for modern multi-core systems. Each process:
-- Runs independently with its own Python interpreter and memory space
-- Has its own Global Interpreter Lock (GIL), eliminating GIL contention
-- Can handle multiple concurrent requests via worker threads
-- Scales linearly across CPU cores for true parallelism
-- Provides fault isolation - one process crash doesn't affect others
+A Robyn server instance runs in **one operating-system process** with one Python interpreter and one shared application state. It does not create Python worker processes or distribute its listening sockets across a process pool.
 
-### Worker Threads
+Concurrency is provided by native threads in the Rust runtime:
 
-Within each process, multiple worker threads provide concurrency:
-- Share the same Python interpreter and memory space
-- Are subject to the GIL for CPU-bound tasks (use more processes for CPU work)
-- Excel at I/O-bound operations where threads can release the GIL
-- Handle database calls, HTTP requests, file operations efficiently
-- Provide request-level concurrency within the same process
+- TCP worker threads handle HTTP/1.1 and HTTP/2 connections.
+- A separate Tokio multithreaded runtime handles HTTP/3/QUIC connections when HTTP/3 is enabled.
+- Synchronous Python route and middleware handlers are dispatched to a bounded blocking-thread pool.
+- Async Python handlers run on the application's asyncio event loop and can overlap while awaiting I/O.
+
+For conventional GIL-enabled CPython, CPU-bound Python bytecode in synchronous handlers cannot execute in parallel just because more threads are configured. On free-threaded CPython, such as CPython 3.15t, compatible extension modules and thread-safe application code can execute synchronous Python handlers in parallel on separate native threads. Async handlers still share the asyncio event loop; CPU-heavy code inside one coroutine blocks that loop until it yields.
+
+### Choosing worker counts
+
+The `--workers` setting configures native TCP worker threads. When HTTP/3 is enabled, `http3_workers` defaults to the TCP worker count and can be overridden in `app.start()`.
+
+On CPU-constrained machines, start with a small worker count and benchmark the real workload. More threads are not automatically faster: they add scheduling and stack memory, and CPU-bound GIL-enabled Python code does not become parallel. For mixed workloads, leave CPU headroom for the operating system, TLS/QUIC processing, and other services.
+
+Robyn's `--processes` command-line option is retained only for compatibility with old scripts. The only accepted value is `1`; values greater than one are rejected.
 
 ## Scaling Configuration
 
@@ -31,15 +34,12 @@ Within each process, multiple worker threads provide concurrency:
 
 <Row>
   <Col>
-    **Single Process Development**: Start simple during development with auto-reload enabled.
+    **Development**: Start with the default single-process configuration and use auto-reload during development.
   </Col>
   <Col sticky>
     <CodeGroup title="Development Scaling">
     ```bash
-    # Development mode (single process, single worker)
     python app.py --dev
-    
-    # Development with custom port
     python app.py --dev --port 3000
     ```
     </CodeGroup>
@@ -48,47 +48,41 @@ Within each process, multiple worker threads provide concurrency:
 
 <Row>
   <Col>
-    **Multi-Core Production**: Scale across all available CPU cores for maximum performance.
+    **Production**: Use the fast preset or select an explicit native worker count. Treat these values as starting points, not fixed recommendations.
   </Col>
   <Col sticky>
     <CodeGroup title="Production Scaling">
     ```bash
-    # Automatic optimization (recommended)
+    # Fast preset (still one process)
     python app.py --fast
-    
-    # Manual configuration for 8-core system
-    python app.py --processes 8 --workers 2
-    
-    # I/O heavy workloads
-    python app.py --processes 4 --workers 4
-    
-    # CPU heavy workloads  
-    python app.py --processes 8 --workers 1
+
+    # Explicit native worker count
+    python app.py --workers 2
+    python app.py --workers 4
     ```
     </CodeGroup>
   </Col>
 </Row>
 
+For more capacity or fault isolation than one instance provides, run multiple independent Robyn instances or containers behind an external load balancer/orchestrator. Each instance remains a single process; this is horizontal replication, not a Robyn multiprocessing worker pool.
+
 ### Advanced Configuration
 
 <Row>
   <Col>
-    **Hardware-Specific Tuning**: Optimize based on your specific hardware and application characteristics.
+    **Hardware-specific tuning**: Select a modest thread count based on the number of available cores, request mix, and memory budget. The examples below are starting points, not universal optimums.
   </Col>
   <Col sticky>
     <CodeGroup title="Advanced Tuning">
     ```bash
-    # High-traffic web API (4-core system)
-    python app.py --processes 4 --workers 3 --log-level INFO
-    
-    # Data processing service (8-core system)
-    python app.py --processes 8 --workers 1 --log-level WARNING
-    
-    # Mixed workload (balanced approach)
-    python app.py --processes 6 --workers 2 --log-level INFO
-    
-    # Maximum concurrency (16-core system)
-    python app.py --processes 8 --workers 4
+    # Small CPU-constrained host
+    python app.py --workers 2
+
+    # I/O-heavy API on a larger host
+    python app.py --workers 4 --log-level INFO
+
+    # CPU-heavy synchronous Python on free-threaded CPython
+    python app.py --workers 4 --log-level WARNING
     ```
     </CodeGroup>
   </Col>
@@ -96,35 +90,14 @@ Within each process, multiple worker threads provide concurrency:
 
 ### Configuration Guidelines
 
-<Row>
-  <Col>
-    **Choosing the Right Configuration**: Use these guidelines to optimize for your specific use case.
-  </Col>
-  <Col sticky>
-    <CodeGroup title="Configuration Guidelines">
-    ```python
-    # For CPU-intensive applications
-    # Rule: processes = CPU cores, workers = 1
-    # Example: 8-core machine
-    python app.py --processes 8 --workers 1
-    
-    # For I/O-intensive applications  
-    # Rule: processes = CPU cores / 2, workers = 2-4
-    # Example: 8-core machine
-    python app.py --processes 4 --workers 3
-    
-    # For balanced applications
-    # Rule: processes = CPU cores / 2, workers = 2
-    # Example: 8-core machine
-    python app.py --processes 4 --workers 2
-    
-    # Memory considerations
-    # Each process uses ~50-100MB base memory
-    # Monitor with: ps aux | grep python
-    ```
-    </CodeGroup>
-  </Col>
-</Row>
+| Workload | Starting point | Notes |
+|---|---|---|
+| Small or CPU-constrained host | `--workers 1` or `--workers 2` | Keeps scheduler overhead low |
+| I/O-heavy API | `--workers 2` to `--workers 4` | More handlers can make progress while I/O is pending |
+| CPU-heavy synchronous Python on standard CPython | Keep the worker count modest | The GIL limits parallel Python bytecode execution |
+| CPU-heavy synchronous Python on free-threaded CPython | Test several worker counts near available cores | Parallelism depends on thread-safe code and free-threaded-compatible extensions |
+
+When HTTP/3 is enabled, `http3_workers` defaults to the TCP `workers` setting. Tune it separately only after measuring QUIC connection concurrency, CPU use, and memory. Each configured connection worker owns native thread/runtime state, so avoid oversubscribing a small machine.
 
 ## Production Deployment Strategies
 
@@ -500,71 +473,63 @@ Within each process, multiple worker threads provide concurrency:
 
 ### Scaling Best Practices
 
-1. **Start Simple**: Begin with `--fast` mode and measure performance
-2. **Profile Your Application**: Identify CPU vs I/O bound operations
-3. **Test Different Configurations**: Benchmark various process/worker combinations
-4. **Monitor Resource Usage**: Watch CPU, memory, and I/O utilization
-5. **Scale Horizontally**: Use multiple instances behind a load balancer
+1. **Start Simple**: Begin with `--fast` or a small `--workers` value and measure performance.
+2. **Profile Your Application**: Identify CPU-bound and I/O-bound work, and check whether Python is running with the GIL enabled.
+3. **Test Thread Counts**: Benchmark different `workers` and, when enabled, `http3_workers` values.
+4. **Monitor Resource Usage**: Watch CPU, memory, thread count, connection count, and I/O.
+5. **Scale Horizontally**: Run independent single-process instances behind a load balancer when one instance is insufficient.
 
 ### Performance Testing
 
 <Row>
   <Col>
-    **Load Testing**: Use tools like wrk, Apache Bench, or Locust to test different configurations and find optimal settings.
+    **Load Testing**: Use tools like wrk, Apache Bench, or Locust to test request throughput and latency. Stop each server before starting another configuration.
   </Col>
   <Col sticky>
     <CodeGroup title="Performance Testing">
     ```bash
-    # Install wrk for load testing
-    # macOS: brew install wrk
-    # Ubuntu: sudo apt install wrk
-    
-    # Test baseline performance
+    # Baseline
+    python app.py --workers 2 &
     wrk -t4 -c100 -d30s http://localhost:8080/health
-    
-    # Test with different configurations
-    # Configuration 1: Single process
-    python app.py --processes 1 --workers 1 &
-    wrk -t4 -c100 -d30s http://localhost:8080/api/endpoint
-    
-    # Configuration 2: Multi-process
-    python app.py --processes 4 --workers 2 &
-    wrk -t4 -c100 -d30s http://localhost:8080/api/endpoint
-    
-    # Configuration 3: Fast mode
+    kill %1
+
+    # Compare a higher native worker count
+    python app.py --workers 4 &
+    wrk -t4 -c100 -d30s http://localhost:8080/health
+    kill %1
+
+    # Compare the fast preset
     python app.py --fast &
-    wrk -t4 -c100 -d30s http://localhost:8080/api/endpoint
-    
-    # Compare results and choose the best configuration
+    wrk -t4 -c100 -d30s http://localhost:8080/health
+    kill %1
     ```
-    
+
     ```python
-    # Python script for automated testing
     import subprocess
     import time
-    import requests
-    
-    def test_configuration(processes, workers, duration=30):
-        # Start server
-        cmd = f"python app.py --processes {processes} --workers {workers}"
-        server = subprocess.Popen(cmd.split())
-        time.sleep(2)  # Wait for startup
-        
+
+    def test_configuration(workers, duration=30):
+        server = subprocess.Popen(
+            ["python", "app.py", "--workers", str(workers)]
+        )
+        time.sleep(2)
+
         try:
-            # Run load test
-            wrk_cmd = f"wrk -t4 -c100 -d{duration}s http://localhost:8080/health"
-            result = subprocess.run(wrk_cmd.split(), capture_output=True, text=True)
+            command = (
+                f"wrk -t4 -c100 -d{duration}s "
+                "http://localhost:8080/health"
+            )
+            result = subprocess.run(
+                command.split(), capture_output=True, text=True, check=False
+            )
             return result.stdout
         finally:
             server.terminate()
-            time.sleep(1)
-    
-    # Test different configurations
-    configs = [(1, 1), (2, 2), (4, 1), (4, 2), (8, 1)]
-    for processes, workers in configs:
-        print(f"\nTesting: {processes} processes, {workers} workers")
-        result = test_configuration(processes, workers)
-        print(result)
+            server.wait(timeout=10)
+
+    for workers in (1, 2, 4):
+        print(f"\nTesting one Robyn process with {workers} native workers")
+        print(test_configuration(workers))
     ```
     </CodeGroup>
   </Col>
@@ -572,59 +537,26 @@ Within each process, multiple worker threads provide concurrency:
 
 ### Environment Variables
 
+Use environment variables for supported runtime settings such as the bind host and port. Set the native worker count using the CLI's `--workers` option.
+
 <Row>
-  <Col>
-    **Configuration via Environment**: Use environment variables for deployment flexibility.
-  </Col>
   <Col sticky>
     <CodeGroup title="Environment Configuration">
     ```bash
-    # Production environment variables
     export ROBYN_HOST=0.0.0.0
     export ROBYN_PORT=8080
     export ROBYN_LOG_LEVEL=INFO
-    export ROBYN_PROCESSES=4
-    export ROBYN_WORKERS=2
-    
-    # Database configuration
+
     export DATABASE_URL=postgresql://user:pass@localhost/db
     export REDIS_URL=redis://localhost:6379/0
-    
-    # Application settings
-    export SECRET_KEY=your-secret-key
-    export DEBUG=false
-    export ENVIRONMENT=production
-    
-    # Start application with environment config
-    python app.py
-    ```
-    
-    ```python
-    # app.py - Using environment variables
-    import os
-    from robyn import Robyn
-    
-    app = Robyn(__file__)
-    
-    # Configuration from environment
-    HOST = os.getenv("ROBYN_HOST", "127.0.0.1")
-    PORT = int(os.getenv("ROBYN_PORT", "8080"))
-    PROCESSES = int(os.getenv("ROBYN_PROCESSES", "1"))
-    WORKERS = int(os.getenv("ROBYN_WORKERS", "1"))
-    LOG_LEVEL = os.getenv("ROBYN_LOG_LEVEL", "INFO")
-    
-    if __name__ == "__main__":
-        app.start(
-            host=HOST,
-            port=PORT,
-            processes=PROCESSES,
-            workers=WORKERS,
-            log_level=LOG_LEVEL
-        )
+
+    python app.py --workers 2
     ```
     </CodeGroup>
   </Col>
 </Row>
+
+---
 
 ---
 

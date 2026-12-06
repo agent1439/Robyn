@@ -508,7 +508,7 @@ class WebTransportSession:
         pass
 
     async def send_datagram(self, payload: bytes) -> None:
-        """Send an unreliable QUIC datagram."""
+        """Send an unreliable QUIC datagram (maximum 64 KiB; use a stream for larger payloads)."""
         pass
 
     async def open_bi(self) -> WebTransportStream:

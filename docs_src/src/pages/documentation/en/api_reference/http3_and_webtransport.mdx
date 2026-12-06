@@ -1,0 +1,93 @@
+export const description =
+  'Enable native HTTP/3 over QUIC and use WebTransport streams and datagrams in Robyn.'
+
+# HTTP/3 and WebTransport
+
+Robyn can serve HTTP/3 directly over QUIC on a UDP listener, alongside its existing TCP listener. HTTP/3 requires a TLS certificate chain and private key in PEM format because QUIC uses TLS 1.3.
+
+## Enable the HTTP/3 listener
+
+The default UDP port is the same numeric port as the TCP listener. TCP and UDP can bind the same port number. Configure `http3_port` when you need a separate UDP port, and allow inbound UDP traffic through the host firewall.
+
+```python
+from robyn import Robyn
+
+app = Robyn(__file__)
+
+@app.get("/health")
+async def health():
+    return {"ok": True}
+
+app.start(
+    host="0.0.0.0",
+    port=8443,
+    workers=2,
+    http3=True,
+    certfile="./certs/fullchain.pem",
+    keyfile="./certs/privkey.pem",
+    # Optional: defaults to the TCP workers setting.
+    http3_workers=2,
+)
+```
+
+The HTTP/3 adapter uses the same dynamic route and middleware dispatcher as TCP. It supports ordinary request headers, cookies, bodies, query parameters, multipart form data, and streaming responses. It rejects request bodies larger than `ROBYN_MAX_PAYLOAD_SIZE` (1 MB by default) before reading a declared oversized body, and also checks the actual received body length.
+
+Static directory mounts configured with `app.serve_directory()` and WebSocket upgrade routes remain TCP-only in this implementation.
+
+## WebTransport
+
+WebTransport is exposed as an HTTP/3 extended CONNECT route. It provides reliable QUIC streams and unreliable QUIC datagrams. Use streams for data that must arrive reliably or is larger than a single datagram.
+
+```python
+from robyn import Robyn, WebTransportSession
+
+app = Robyn(__file__)
+
+@app.web_transport("/transport")
+async def transport(session: WebTransportSession):
+    # Client-initiated bidirectional stream.
+    incoming = await session.accept_bi()
+    message = await incoming.read()
+    await incoming.write(message.upper())
+    await incoming.finish()
+
+    # Client-initiated unidirectional stream.
+    incoming_uni = await session.accept_uni()
+    chunks = bytearray()
+    while chunk := await incoming_uni.read():
+        chunks.extend(chunk)
+
+    # Server-initiated unidirectional stream.
+    outgoing_uni = await session.open_uni()
+    await outgoing_uni.write(bytes(chunks).upper())
+    await outgoing_uni.finish()
+
+    # Unreliable datagram.
+    datagram = await session.recv_datagram()
+    await session.send_datagram(b"echo:" + datagram)
+
+app.start(
+    port=8443,
+    http3=True,
+    certfile="./certs/fullchain.pem",
+    keyfile="./certs/privkey.pem",
+)
+```
+
+A handler can also receive `request.webtransport`. A WebTransport session remains active for the lifetime of its handler; returning from the handler closes the session. `WebTransportSession` also provides `open_bi()`, `open_uni()`, `drain()`, and `close(code, reason)`.
+
+### Current interoperability and resource limits
+
+- WebTransport is experimental in this integration. The underlying h3 fork does not yet provide WebTransport flow control, so Robyn currently permits one WebTransport session per QUIC connection.
+- Quinn does not implement the WebTransport `RESET_STREAM_AT` transport extension. Test cancellation and reset behavior against the exact browser/client versions you plan to deploy.
+- The Python datagram API limits payloads to 64 KiB before copying them. The effective datagram size is also constrained by path MTU and QUIC transport limits; use a stream for larger payloads.
+- Stream handoff queues and QUIC datagram buffers are bounded. Under overload, streams or datagrams may be refused/dropped rather than accumulating without limit.
+- WebTransport draft negotiation depends on the client and the h3 fork version. Verify browser interoperability in your own deployment environment.
+
+## Worker model
+
+Robyn remains one operating-system process. `workers` controls native TCP worker threads; `http3_workers` controls the separate QUIC runtime's worker threads and defaults to `workers`.
+
+On conventional GIL-enabled CPython, CPU-bound Python bytecode in synchronous handlers is not parallelized simply by increasing the worker count. On free-threaded CPython, such as CPython 3.15t, compatible native dependencies and thread-safe application code can execute synchronous handlers on multiple native threads in parallel. Async handlers continue to run on the shared asyncio event loop, so CPU-heavy code inside one coroutine still blocks that loop until it yields.
+
+Avoid oversubscribing a CPU-constrained machine. Start with a low worker count, load-test the real request mix, and compare CPU utilization, latency, throughput, and memory before increasing it. The repository includes `benchmark_http3.sh` for comparing matched TCP/HTTP/1.1 and QUIC/HTTP/3 routes using an `oha` build with HTTP/3 support.
