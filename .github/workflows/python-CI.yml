@@ -99,4 +99,6 @@ jobs:
           print("Robyn and Pydantic imported with the GIL disabled:", robyn.__version__, pydantic.__version__)
           PY
       - name: Run test suite
+        env:
+          ROBYN_HTTP3_EXPECT_FREE_THREADED: "1"
         run: pytest -q

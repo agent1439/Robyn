@@ -14,7 +14,6 @@ import socket
 import ssl
 import subprocess
 import sys
-import sysconfig
 import tempfile
 import time
 import urllib.request
@@ -318,7 +317,10 @@ async def _exercise_http3(port: int):
         assert stream_body == b"robyn-http3-stream"
         assert parallel_status == 200
         assert parallel_info["thread_id"] > 0
-        if sysconfig.get_config_var("Py_GIL_DISABLED") == 1:
+        if os.environ.get("ROBYN_HTTP3_EXPECT_FREE_THREADED") == "1":
+            # The aioquic client may run on standard CPython while this
+            # process launches the free-threaded Robyn server. Assert the
+            # values reported by the server handler, not by the client.
             assert parallel_info["gil_disabled_build"] is True
             assert parallel_info["gil_enabled"] is False
         parallel_thread_ids.append(parallel_info["thread_id"])
