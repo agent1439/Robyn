@@ -519,8 +519,12 @@ class WebTransportSession:
         """Open a server-initiated unidirectional send stream."""
         pass
 
-    def close(self) -> None:
-        """Close the WebTransport session."""
+    async def drain(self) -> None:
+        """Ask the peer to close the session gracefully while keeping it usable."""
+        pass
+
+    async def close(self, code: int = 0, reason: str = "") -> None:
+        """Close the session with an application error code and reason."""
         pass
 
 
