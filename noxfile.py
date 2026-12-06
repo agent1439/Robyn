@@ -1,39 +1,22 @@
 import nox
 
 
-@nox.session(python=["3.10", "3.11", "3.12", "3.13", "3.14"])
+@nox.session(python=["3.10", "3.11", "3.12", "3.13", "3.14", "3.15"])
 def tests(session):
-    session.run("pip", "install", "poetry==1.3.0")
-    session.run("pip", "install", "maturin")
-    session.run(
-        "poetry",
-        "export",
-        "--with",
-        "test",
-        "--with",
-        "dev",
-        "--without-hashes",
-        "--output",
-        "requirements.txt",
+    """Build the extension for each interpreter and run the test suite."""
+    session.install("maturin>=1.15.0,<2.0")
+    session.install("-e", ".")
+    session.install(
+        "pytest>=9.0.2",
+        "pytest-codspeed>=4.2.0",
+        "requests==2.28.2",
+        "websocket-client==1.5.0",
     )
-    session.run("pip", "install", "-r", "requirements.txt")
-    session.run("pip", "install", "-e", ".")
-
-    args = [
-        "maturin",
-        "build",
-        "-i",
-        "python",
-        "--out",
-        "dist",
-    ]
-
-    session.run(*args)
-    session.run("pip", "install", "--no-index", "--find-links=dist/", "robyn")
+    session.run("maturin", "develop", "--release")
     session.run("pytest")
 
 
 @nox.session(python=["3.11"])
 def lint(session):
-    session.run("pip", "install", "black", "ruff")
+    session.install("black", "ruff")
     session.run("black", "robyn/", "integration_tests/")
