@@ -34,7 +34,7 @@ fn get_version() -> String {
     env!("CARGO_PKG_VERSION").into()
 }
 
-#[pymodule]
+#[pymodule(gil_used = false)]
 pub fn robyn(_py: Python, m: &Bound<'_, PyModule>) -> PyResult<()> {
     // the pymodule class/function to make the rustPyFunctions available
     m.add_function(wrap_pyfunction!(get_version, m)?)?;
