@@ -114,8 +114,7 @@ impl PyWebTransportSession {
                 .await
                 .ok_or_else(|| PyRuntimeError::new_err("WebTransport session is closed"))?;
             Python::attach(|py| {
-                Py::new(py, PyWebTransportStream::from_recv(recv))
-                    .map(|stream| stream.into_any())
+                Py::new(py, PyWebTransportStream::from_recv(recv)).map(|stream| stream.into_any())
             })
         })
     }
@@ -190,8 +189,7 @@ impl PyWebTransportSession {
                 .map_err(|_| PyRuntimeError::new_err("WebTransport stream opener stopped"))?
                 .map_err(PyRuntimeError::new_err)?;
             Python::attach(|py| {
-                Py::new(py, PyWebTransportStream::from_send(send))
-                    .map(|stream| stream.into_any())
+                Py::new(py, PyWebTransportStream::from_send(send)).map(|stream| stream.into_any())
             })
         })
     }
@@ -280,11 +278,7 @@ impl PyWebTransportStream {
 impl PyWebTransportStream {
     /// Read up to `max_bytes` from the stream. Returns empty bytes on EOF.
     #[pyo3(signature = (max_bytes=65536))]
-    pub fn read<'py>(
-        &self,
-        py: Python<'py>,
-        max_bytes: usize,
-    ) -> PyResult<Bound<'py, PyAny>> {
+    pub fn read<'py>(&self, py: Python<'py>, max_bytes: usize) -> PyResult<Bound<'py, PyAny>> {
         let reader = self
             .reader
             .as_ref()
@@ -310,11 +304,10 @@ impl PyWebTransportStream {
         py: Python<'py>,
         payload: &Bound<'py, PyBytes>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let writer = self
-            .writer
-            .as_ref()
-            .cloned()
-            .ok_or_else(|| PyRuntimeError::new_err("This WebTransport stream is receive-only"))?;
+        let writer =
+            self.writer.as_ref().cloned().ok_or_else(|| {
+                PyRuntimeError::new_err("This WebTransport stream is receive-only")
+            })?;
         let payload = payload.as_bytes().to_vec();
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             writer
@@ -329,11 +322,10 @@ impl PyWebTransportStream {
 
     /// Finish the send side of this stream.
     pub fn finish<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        let writer = self
-            .writer
-            .as_ref()
-            .cloned()
-            .ok_or_else(|| PyRuntimeError::new_err("This WebTransport stream is receive-only"))?;
+        let writer =
+            self.writer.as_ref().cloned().ok_or_else(|| {
+                PyRuntimeError::new_err("This WebTransport stream is receive-only")
+            })?;
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             writer
                 .lock()

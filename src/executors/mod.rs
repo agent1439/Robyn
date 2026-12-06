@@ -307,12 +307,9 @@ where
         tokio::task::spawn_blocking(move || {
             Python::attach(|py| -> Result<MiddlewareReturn> {
                 let output = match context.as_ref() {
-                    Some(ctx) => get_function_output_in_context(
-                        &function,
-                        py,
-                        ctx.bind(py),
-                        &input,
-                    )?,
+                    Some(ctx) => {
+                        get_function_output_in_context(&function, py, ctx.bind(py), &input)?
+                    }
                     None => get_function_output(&function, py, &input)?,
                 };
 
@@ -534,12 +531,7 @@ pub async fn execute_after_middleware_function(
                         &request,
                         &response,
                     )?,
-                    None => get_function_output_with_two_args(
-                        &function,
-                        py,
-                        &request,
-                        &response,
-                    )?,
+                    None => get_function_output_with_two_args(&function, py, &request, &response)?,
                 };
 
                 match output.extract::<Response>() {
@@ -603,12 +595,9 @@ pub async fn execute_http_function(
         tokio::task::spawn_blocking(move || {
             Python::attach(|py| -> PyResult<ResponseType> {
                 let output = match context.as_ref() {
-                    Some(ctx) => get_function_output_in_context(
-                        &function,
-                        py,
-                        ctx.bind(py),
-                        &request,
-                    )?,
+                    Some(ctx) => {
+                        get_function_output_in_context(&function, py, ctx.bind(py), &request)?
+                    }
                     None => get_function_output(&function, py, &request)?,
                 };
                 extract_response_type_bound(output)

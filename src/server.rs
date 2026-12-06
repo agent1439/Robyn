@@ -358,8 +358,7 @@ impl Server {
         if event_loop.is_err() {
             if let Some(function) = shutdown_handler {
                 if function.is_async {
-                    let task_locals =
-                        Python::attach(|py| TASK_LOCALS.get().unwrap().clone_ref(py));
+                    let task_locals = Python::attach(|py| TASK_LOCALS.get().unwrap().clone_ref(py));
 
                     pyo3_async_runtimes::tokio::run_until_complete(
                         task_locals.event_loop(_py),
@@ -663,7 +662,13 @@ pub(crate) async fn dispatch_request(
             request.path_params = route_params;
         }
         for before_middleware in all_before {
-            request = match execute_middleware_function(&request, &before_middleware, ctx_ref, offload_sync_python).await
+            request = match execute_middleware_function(
+                &request,
+                &before_middleware,
+                ctx_ref,
+                offload_sync_python,
+            )
+            .await
             {
                 Ok(MiddlewareReturn::Request(r)) => r,
                 Ok(MiddlewareReturn::Response(r)) => {
@@ -770,7 +775,6 @@ pub(crate) async fn dispatch_request(
     }
 
     response
- 
 }
 
 fn get_traceback(error: &PyErr) -> String {

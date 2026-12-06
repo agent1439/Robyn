@@ -8,10 +8,10 @@ mod io_helpers;
 mod routers;
 mod runtime;
 mod server;
-mod webtransport;
 mod shared_socket;
 mod types;
 mod websockets;
+mod webtransport;
 
 use server::Server;
 use shared_socket::SocketHeld;

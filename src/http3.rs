@@ -15,21 +15,22 @@ use std::{
 use anyhow::{anyhow, Context, Result};
 use bytes::{Buf, Bytes};
 use h3_quinn::{BidiStream as H3BidiStream, Connection as H3QuinnConnection};
-use h3_webtransport::server::{Accepted as H3WebTransportAccepted, AcceptedBi, WebTransportSession as H3WebTransportSession};
+use h3_webtransport::server::{
+    Accepted as H3WebTransportAccepted, AcceptedBi, WebTransportSession as H3WebTransportSession,
+};
 use log::{error, warn};
 use pyo3::{prelude::*, types::PyBytes};
+use pyo3_async_runtimes::TaskLocals;
 use quinn::{crypto::rustls::QuicServerConfig, Endpoint, ServerConfig as QuinnServerConfig};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
-use tokio::{
-    runtime::Builder as RuntimeBuilder,
-    sync::Semaphore,
-};
-use pyo3_async_runtimes::TaskLocals;
+use tokio::{runtime::Builder as RuntimeBuilder, sync::Semaphore};
 
 use crate::{
-    routers::{const_router::ConstRouter, http_router::HttpRouter, middleware_router::MiddlewareRouter, Router},
+    routers::{
+        const_router::ConstRouter, http_router::HttpRouter, middleware_router::MiddlewareRouter,
+        Router,
+    },
     server::dispatch_request,
-    webtransport::{PyWebTransportSession, WebTransportCommand, WebTransportSessionChannels},
     types::{
         cookie::Cookies,
         headers::Headers,
@@ -37,6 +38,7 @@ use crate::{
         response::{Response, ResponseType},
         HttpMethod,
     },
+    webtransport::{PyWebTransportSession, WebTransportCommand, WebTransportSessionChannels},
 };
 
 const ALPN_H3: &[u8] = b"h3";
@@ -113,9 +115,9 @@ pub(crate) fn start(
     match ready_rx.recv_timeout(std::time::Duration::from_secs(10)) {
         Ok(Ok(())) => Ok(()),
         Ok(Err(message)) => Err(anyhow!(message)),
-        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-            Err(anyhow!("HTTP/3 runtime exited before binding its UDP listener"))
-        }
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(anyhow!(
+            "HTTP/3 runtime exited before binding its UDP listener"
+        )),
         Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
             Err(anyhow!("timed out waiting for HTTP/3 UDP listener startup"))
         }
@@ -127,21 +129,21 @@ fn make_server_config(
     keyfile: &str,
     max_incoming: usize,
 ) -> Result<QuinnServerConfig> {
-    let cert_file = File::open(certfile).with_context(|| format!("cannot open TLS certificate {certfile}"))?;
-    let key_file = File::open(keyfile).with_context(|| format!("cannot open TLS private key {keyfile}"))?;
+    let cert_file =
+        File::open(certfile).with_context(|| format!("cannot open TLS certificate {certfile}"))?;
+    let key_file =
+        File::open(keyfile).with_context(|| format!("cannot open TLS private key {keyfile}"))?;
 
-    let certs: Vec<CertificateDer<'static>> =
-        rustls_pemfile::certs(&mut BufReader::new(cert_file))
-            .collect::<std::result::Result<Vec<_>, _>>()
-            .context("failed to parse PEM certificate chain")?;
+    let certs: Vec<CertificateDer<'static>> = rustls_pemfile::certs(&mut BufReader::new(cert_file))
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .context("failed to parse PEM certificate chain")?;
     if certs.is_empty() {
         return Err(anyhow!("TLS certificate file contains no certificates"));
     }
 
-    let key: PrivateKeyDer<'static> =
-        rustls_pemfile::private_key(&mut BufReader::new(key_file))
-            .context("failed to parse PEM private key")?
-            .ok_or_else(|| anyhow!("TLS private key file contains no supported private key"))?;
+    let key: PrivateKeyDer<'static> = rustls_pemfile::private_key(&mut BufReader::new(key_file))
+        .context("failed to parse PEM private key")?
+        .ok_or_else(|| anyhow!("TLS private key file contains no supported private key"))?;
 
     // With ring enabled explicitly, make the provider deterministic instead of
     // depending on another extension having installed a process-global provider.
@@ -153,8 +155,8 @@ fn make_server_config(
         .context("invalid TLS certificate/private-key pair")?;
     tls.alpn_protocols = vec![ALPN_H3.to_vec()];
 
-    let crypto = QuicServerConfig::try_from(tls)
-        .context("failed to create QUIC TLS configuration")?;
+    let crypto =
+        QuicServerConfig::try_from(tls).context("failed to create QUIC TLS configuration")?;
     let mut config = QuinnServerConfig::with_crypto(Arc::new(crypto));
     // Bound half-open connection state as well as accepted connection tasks.
     config.max_incoming(max_incoming.max(1));
@@ -294,14 +296,16 @@ async fn serve_connection(
             h3::ext::WebTransportDraft::Draft15,
             h3::ext::WebTransportDraft::Draft17,
         ]);
-    let mut connection = builder.build(transport).await.context("failed to initialize HTTP/3 connection")?;
+    let mut connection = builder
+        .build(transport)
+        .await
+        .context("failed to initialize HTTP/3 connection")?;
 
     // Resolve multiple request headers concurrently. A slow/incomplete
     // request stream must not block accepting later streams or processing
     // connection control traffic (including QUIC/HTTP3 flow-control updates).
     let mut pending_requests = tokio::task::JoinSet::new();
-    let pending_request_slots =
-        Arc::new(Semaphore::new(MAX_PENDING_HTTP3_REQUEST_HEADERS));
+    let pending_request_slots = Arc::new(Semaphore::new(MAX_PENDING_HTTP3_REQUEST_HEADERS));
     let mut accepting_requests = true;
 
     loop {
@@ -572,7 +576,9 @@ async fn send_empty_http3_response(
     stream: &mut H3RequestStream,
     status: http::StatusCode,
 ) -> Result<()> {
-    stream.send_response(http::Response::builder().status(status).body(())?).await?;
+    stream
+        .send_response(http::Response::builder().status(status).body(())?)
+        .await?;
     stream.finish().await?;
     Ok(())
 }
@@ -597,8 +603,13 @@ fn webtransport_request(
         .map(|authority| authority.as_str().to_owned())
         .or_else(|| headers.get(String::from("host")))
         .unwrap_or_else(|| remote_address.ip().to_string());
-    let path_and_query = uri.path_and_query().map(|value| value.as_str()).unwrap_or("/");
-    let (path, query) = path_and_query.split_once('?').unwrap_or((path_and_query, ""));
+    let path_and_query = uri
+        .path_and_query()
+        .map(|value| value.as_str())
+        .unwrap_or("/");
+    let (path, query) = path_and_query
+        .split_once('?')
+        .unwrap_or((path_and_query, ""));
     let mut robyn_request = Request::from_parts(
         http::Method::CONNECT.as_str().to_owned(),
         scheme,
@@ -891,7 +902,11 @@ async fn handle_request(
         .filter(|length| *length <= max_payload_size)
         .unwrap_or(0);
     let mut body = Vec::with_capacity(body_capacity);
-    while let Some(mut chunk) = stream.recv_data().await.context("failed to read HTTP/3 request body")? {
+    while let Some(mut chunk) = stream
+        .recv_data()
+        .await
+        .context("failed to read HTTP/3 request body")?
+    {
         let bytes = chunk.copy_to_bytes(chunk.remaining());
         if body.len().saturating_add(bytes.len()) > max_payload_size {
             let response = http::Response::builder()
@@ -935,8 +950,13 @@ async fn handle_request(
         .map(|authority| authority.as_str().to_owned())
         .or_else(|| headers.get(String::from("host")))
         .unwrap_or_else(|| remote_address.ip().to_string());
-    let path_and_query = uri.path_and_query().map(|value| value.as_str()).unwrap_or("/");
-    let (path, query) = path_and_query.split_once('?').unwrap_or((path_and_query, ""));
+    let path_and_query = uri
+        .path_and_query()
+        .map(|value| value.as_str())
+        .unwrap_or("/");
+    let (path, query) = path_and_query
+        .split_once('?')
+        .unwrap_or((path_and_query, ""));
     let request = Request::from_parts(
         method,
         scheme,
@@ -974,9 +994,7 @@ async fn handle_request(
 }
 
 fn response_body_forbidden(status: u16, head_request: bool) -> bool {
-    head_request
-        || (100..200).contains(&status)
-        || matches!(status, 204 | 205 | 304)
+    head_request || (100..200).contains(&status) || matches!(status, 204 | 205 | 304)
 }
 
 async fn send_response(
@@ -986,11 +1004,8 @@ async fn send_response(
 ) -> Result<()> {
     match response {
         ResponseType::Standard(response) => {
-            let wire_response = response_to_http3(
-                response.status_code,
-                &response.headers,
-                &response.cookies,
-            );
+            let wire_response =
+                response_to_http3(response.status_code, &response.headers, &response.cookies);
             stream.send_response(wire_response).await?;
             let body_forbidden = response_body_forbidden(response.status_code, head_request);
             if !body_forbidden && !response.description.is_empty() {
@@ -1052,7 +1067,10 @@ fn response_to_http3(status: u16, headers: &Headers, cookies: &Cookies) -> http:
 
     // HTTP/2 and HTTP/3 forbid connection-specific headers.
     for (name, value) in headers.multi_items() {
-        if matches!(name.as_str(), "connection" | "keep-alive" | "proxy-connection" | "transfer-encoding" | "upgrade") {
+        if matches!(
+            name.as_str(),
+            "connection" | "keep-alive" | "proxy-connection" | "transfer-encoding" | "upgrade"
+        ) {
             continue;
         }
         if http::header::HeaderName::from_bytes(name.as_bytes()).is_ok()
@@ -1095,7 +1113,6 @@ fn next_python_chunk(generator: Py<PyAny>) -> Option<(Vec<u8>, Py<PyAny>)> {
     })
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1113,11 +1130,11 @@ mod tests {
 
         assert_eq!(response.status(), http::StatusCode::OK);
         assert!(response.headers().get(http::header::CONNECTION).is_none());
-        assert!(response.headers().get(http::header::TRANSFER_ENCODING).is_none());
-        assert_eq!(
-            response.headers().get_all("x-trace-id").iter().count(),
-            2
-        );
+        assert!(response
+            .headers()
+            .get(http::header::TRANSFER_ENCODING)
+            .is_none());
+        assert_eq!(response.headers().get_all("x-trace-id").iter().count(), 2);
         assert_eq!(
             response.headers().get(http::header::CONTENT_TYPE).unwrap(),
             "application/json"
