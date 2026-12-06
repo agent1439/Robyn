@@ -260,8 +260,7 @@ async fn serve_connection(
             h3::ext::WebTransportDraft::Draft02,
             h3::ext::WebTransportDraft::Draft07,
             h3::ext::WebTransportDraft::Draft13,
-        ])
-        .max_field_section_size(MAX_HTTP3_HEADER_LIST_SIZE);
+        ]);
     let mut connection = builder.build(transport).await.context("failed to initialize HTTP/3 connection")?;
 
     // Resolve multiple request headers concurrently. A slow/incomplete
@@ -691,20 +690,6 @@ async fn handle_request(
     excluded_response_headers_paths: Option<Vec<String>>,
     task_locals: Arc<TaskLocals>,
 ) -> Result<()> {
-    // WebTransport CONNECT requests require a session driver and must not be
-    // dispatched as ordinary HTTP routes.
-    if request.method() == http::Method::CONNECT
-        && request.extensions().get::<h3::ext::Protocol>() == Some(&h3::ext::Protocol::WEB_TRANSPORT)
-    {
-        let response = http::Response::builder()
-            .status(http::StatusCode::NOT_IMPLEMENTED)
-            .body(())
-            .unwrap();
-        stream.send_response(response).await?;
-        stream.finish().await?;
-        return Ok(());
-    }
-
     // Honor a valid bounded Content-Length hint to avoid repeated Vec
     // growth for the common case. Never trust the header beyond the already
     // enforced maximum request-body size.
