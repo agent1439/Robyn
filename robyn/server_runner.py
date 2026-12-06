@@ -56,6 +56,7 @@ def run_server(
     client_timeout: int = 30,
     keep_alive_timeout: int = 20,
     http3_port: int | None = None,
+    http3_workers: int | None = None,
     certfile: str | None = None,
     keyfile: str | None = None,
 ) -> None:
@@ -106,7 +107,7 @@ def run_server(
         raise ValueError("Both certfile and keyfile must be supplied for HTTP/3")
 
     if certfile is not None and keyfile is not None:
-        server.start_http3(url, http3_port or port, certfile, keyfile, workers)
+        server.start_http3(url, http3_port or port, certfile, keyfile, http3_workers or 1)
 
     if open_browser:
         logger.info("Opening browser...")

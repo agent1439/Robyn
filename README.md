@@ -82,7 +82,7 @@ app.start(
 )
 ```
 
-Allow inbound UDP traffic on the HTTP/3 port in your firewall. Set `http3_port` to use a different UDP port. The HTTP/3 listener shares Robyn's route and middleware dispatcher with the TCP listener. HTTP/3 is currently opt-in; WebTransport sessions, WebTransport streams, and QUIC datagrams are not exposed by the Python API yet.
+Allow inbound UDP traffic on the HTTP/3 port in your firewall. Set `http3_port` to use a different UDP port. The HTTP/3 listener shares Robyn's route and middleware dispatcher with the TCP listener. Its Tokio worker pool defaults to one thread; increase `http3_workers` separately from TCP's `workers` setting when QUIC-side Python handler concurrency needs more CPU capacity. HTTP/3 is currently opt-in; WebTransport sessions, WebTransport streams, and QUIC datagrams are not exposed by the Python API yet.
 
 ### 🏃 Run your code
 
