@@ -1248,10 +1248,13 @@ fn find_valid_multipart_delimiter(
     let mut search_from = from;
     loop {
         let index = find_bytes(body, delimiter, search_from)?;
-        if !delimiter_includes_crlf && index > 0 && body.get(index - 2..index) != Some(&b"\r\n"[..])
-        {
-            search_from = index.saturating_add(1);
-            continue;
+        if !delimiter_includes_crlf && index > 0 {
+            // A malformed candidate can begin at byte offset one; check the
+            // prefix length before slicing so hostile input cannot underflow.
+            if index < 2 || body.get(index - 2..index) != Some(&b"\r\n"[..]) {
+                search_from = index.saturating_add(1);
+                continue;
+            }
         }
         let suffix_start = index + delimiter.len();
         let suffix = body.get(suffix_start..suffix_start.saturating_add(2))?;
@@ -1506,6 +1509,18 @@ mod tests {
         let headers = Headers::new(None);
         let response = response_to_http3(204, &headers, &Cookies::new());
         assert_eq!(response.status(), http::StatusCode::NO_CONTENT);
+    }
+
+    #[test]
+    fn multipart_boundary_search_handles_short_malformed_prefixes() {
+        assert_eq!(
+            find_valid_multipart_delimiter(b"x--boundary\r\n", b"--boundary", 0, false),
+            None
+        );
+        assert_eq!(
+            find_valid_multipart_delimiter(b"--boundary\r\n", b"--boundary", 0, false),
+            Some((0, false))
+        );
     }
 
     #[test]
