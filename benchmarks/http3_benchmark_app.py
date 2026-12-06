@@ -1,6 +1,6 @@
 """Small, deterministic application for comparing Robyn TCP and HTTP/3.
 
-Run through scripts/benchmark_http3.sh, which supplies a temporary TLS
+Run through benchmark_http3.sh, which supplies a temporary TLS
 certificate and starts one Robyn process with both listeners enabled.
 """
 
