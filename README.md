@@ -94,8 +94,11 @@ app = Robyn(__file__)
 @app.web_transport("/transport")
 async def transport(session: WebTransportSession):
     stream = await session.accept_bi()
-    message = await stream.read()
-    await stream.write(message)
+    while True:
+        chunk = await stream.read()
+        if not chunk:
+            break
+        await stream.write(chunk)
     await stream.finish()
 
     # Datagrams are independent of stream ordering and may be dropped.
