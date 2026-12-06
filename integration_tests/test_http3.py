@@ -376,7 +376,7 @@ async def _exercise_http3(port: int):
         assert json.loads(sync_body) == {"protocol": "HTTP/3", "kind": "sync"}
         assert async_status == 200
         assert json.loads(async_body) == {"protocol": "HTTP/3", "kind": "async"}
-        assert echo_status == 200
+        assert echo_status == 200, f"HTTP/3 /echo returned {echo_status}, body={echo_body!r}"
         assert json.loads(echo_body) == {
             "body": "request-body-over-http3",
             "query": "quic",
@@ -464,7 +464,7 @@ def test_native_http3_handles_multiplexed_requests_and_streaming():
                     )
                 try:
                     with urllib.request.urlopen(
-                        f"http://127.0.0.1:{port}/sync", timeout=1
+                        f"http://127.0.0.1:{port}/ready", timeout=1
                     ) as response:
                         if response.status == 200:
                             break
@@ -486,9 +486,13 @@ def test_native_http3_handles_multiplexed_requests_and_streaming():
                 timeout=90,
             )
             if client.returncode != 0:
+                log_file.flush()
+                log_file.seek(0)
+                server_log = log_file.read()
                 raise AssertionError(
                     "HTTP/3 client failed:\\n"
                     f"stdout:\\n{client.stdout}\\nstderr:\\n{client.stderr}"
+                    f"\\nRobyn server log:\\n{server_log}"
                 )
         finally:
             if process.poll() is None:

@@ -13,6 +13,11 @@ parallel_handler_barriers = {
 }
 
 
+@app.get("/ready", const=True)
+def ready_route():
+    return "ready"
+
+
 @app.get("/sync")
 def sync_route():
     return {"protocol": "HTTP/3", "kind": "sync"}
