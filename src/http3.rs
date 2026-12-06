@@ -92,8 +92,12 @@ pub(crate) fn start(
     thread::Builder::new()
         .name("robyn-http3".to_owned())
         .spawn(move || {
+            // HTTP/3 h3 state and Python awaitables run on the dedicated
+            // per-connection LocalSet threads below. Keep the shared Tokio
+            // scheduler small for Send-only transport/handoff tasks; synchronous
+            // Python handlers still get a bounded blocking pool sized by workers.
             let runtime = match RuntimeBuilder::new_multi_thread()
-                .worker_threads(workers.max(1))
+                .worker_threads(1)
                 .max_blocking_threads(workers.max(1))
                 .enable_all()
                 .build()
