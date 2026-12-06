@@ -249,7 +249,7 @@ async def _exercise_http3(port: int):
 
     protocol = _make_http3_protocol()
 
-    async def exercise_connection():
+    async def exercise_connection(group: str):
         configuration = QuicConfiguration(is_client=True, alpn_protocols=H3_ALPN)
         configuration.max_datagram_frame_size = 65536
         configuration.verify_mode = ssl.CERT_NONE
@@ -288,13 +288,17 @@ async def _exercise_http3(port: int):
                     content_type=b"multipart/form-data; boundary=RobynBoundary",
                 ),
                 client.request(port, "/stream"),
-                client.request(port, "/parallel-sync"),
+                client.request(port, f"/parallel-sync?group={group}"),
+                client.request(port, f"/parallel-sync?group={group}"),
                 client.exercise_webtransport(port, "/transport"),
             )
 
     # Two independent QUIC connections exercise the worker distribution as
     # well as HTTP/3 stream multiplexing within each connection.
-    first, second = await asyncio.gather(exercise_connection(), exercise_connection())
+    first, second = await asyncio.gather(
+        exercise_connection("connection-a"),
+        exercise_connection("connection-b"),
+    )
 
     parallel_thread_ids = []
     for responses in (first, second):
@@ -303,8 +307,10 @@ async def _exercise_http3(port: int):
         echo_status, echo_body = responses[2]
         multipart_status, multipart_response = responses[3]
         stream_status, stream_body = responses[4]
-        parallel_status, parallel_body = responses[5]
-        parallel_info = json.loads(parallel_body)
+        parallel_results = [
+            (responses[5][0], json.loads(responses[5][1])),
+            (responses[6][0], json.loads(responses[6][1])),
+        ]
 
         assert sync_status == 200
         assert json.loads(sync_body) == {"protocol": "HTTP/3", "kind": "sync"}
@@ -322,20 +328,19 @@ async def _exercise_http3(port: int):
         }
         assert stream_status == 200
         assert stream_body == b"robyn-http3-stream"
-        assert parallel_status == 200
-        assert parallel_info["thread_id"] > 0
+        assert all(status == 200 for status, _ in parallel_results)
+        parallel_infos = [info for _, info in parallel_results]
+        assert all(info["group"] == ("connection-a" if responses is first else "connection-b") for info in parallel_infos)
+        assert all(info["thread_id"] > 0 for info in parallel_infos)
         if os.environ.get("ROBYN_HTTP3_EXPECT_FREE_THREADED") == "1":
             # The aioquic client may run on standard CPython while this
             # process launches the free-threaded Robyn server. Assert the
             # values reported by the server handler, not by the client.
-            assert parallel_info["gil_disabled_build"] is True
-            assert parallel_info["gil_enabled"] is False
-        parallel_thread_ids.append(parallel_info["thread_id"])
-        assert responses[6] is None
-
-    # These two synchronous handlers must have occupied separate OS threads
-    # at the same time (they share a two-party barrier inside Python).
-    assert len(set(parallel_thread_ids)) == 2
+            assert all(info["gil_disabled_build"] is True for info in parallel_infos)
+            assert all(info["gil_enabled"] is False for info in parallel_infos)
+        # Both parallel requests are streams on this same QUIC connection.
+        assert len({info["thread_id"] for info in parallel_infos}) == 2
+        assert responses[7] is None
 
 
 def test_native_http3_handles_multiplexed_requests_and_streaming():
