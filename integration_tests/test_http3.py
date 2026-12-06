@@ -307,6 +307,12 @@ async def _exercise_http3(port: int):
                 ),
                 client.request(
                     port,
+                    "/echo?value=oversized",
+                    method="POST",
+                    body=b"x" * 2049,
+                ),
+                client.request(
+                    port,
                     "/multipart",
                     method="POST",
                     body=(
@@ -336,7 +342,7 @@ async def _exercise_http3(port: int):
                 )
             requests.append(client.exercise_webtransport(port, "/transport"))
             results = await asyncio.gather(*requests)
-            return results[:5], results[5:-1], results[-1]
+            return results[:6], results[6:-1], results[-1]
 
     # Two independent QUIC connections exercise connection distribution.
     # The first also carries two concurrent CPU-bound synchronous requests,
@@ -352,7 +358,8 @@ async def _exercise_http3(port: int):
         async_status, async_body = base_responses[1]
         echo_status, echo_body = base_responses[2]
         multipart_status, multipart_response = base_responses[3]
-        stream_status, stream_body = base_responses[4]
+        oversized_status, oversized_body = base_responses[4]
+        stream_status, stream_body = base_responses[5]
 
         assert sync_status == 200
         assert json.loads(sync_body) == {"protocol": "HTTP/3", "kind": "sync"}
@@ -368,6 +375,8 @@ async def _exercise_http3(port: int):
             "username": "robyn",
             "file": "hello file",
         }
+        assert oversized_status == 413
+        assert oversized_body == b""
         assert stream_status == 200
         assert stream_body == b"robyn-http3-stream"
 
@@ -414,6 +423,7 @@ def test_native_http3_handles_multiplexed_requests_and_streaming():
 
         env = os.environ.copy()
         env["ROBYN_HTTP3_TEST_PORT"] = str(port)
+        env["ROBYN_MAX_PAYLOAD_SIZE"] = "2048"
         env["ROBYN_HTTP3_TEST_CERT"] = str(certfile)
         env["ROBYN_HTTP3_TEST_KEY"] = str(keyfile)
         log_file = tempfile.TemporaryFile(mode="w+t")
