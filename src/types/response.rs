@@ -125,7 +125,7 @@ fn create_python_stream(
 ) -> Pin<Box<dyn Stream<Item = Result<Bytes, actix_web::Error>> + Send>> {
     Box::pin(futures::stream::unfold(generator, |generator| async move {
         match tokio::task::spawn_blocking(move || {
-            Python::with_gil(|py| {
+            Python::attach(|py| {
                 let gen = generator.bind(py);
 
                 match gen.call_method0("__next__") {

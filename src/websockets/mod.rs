@@ -49,7 +49,7 @@ impl WebSocketChannel {
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let mut rx = receiver.lock().await;
             let next = rx.recv().await;
-            Python::with_gil(|py| match next {
+            Python::attach(|py| match next {
                 Some(Some(WsPayload::Text(text))) => {
                     Ok(Some(text.into_pyobject(py)?.into_any().unbind()))
                 }
@@ -89,7 +89,7 @@ impl Actor for WebSocketConnector {
 
         let (tx, rx) = mpsc::unbounded_channel::<Option<WsPayload>>();
         self.message_sender = Some(tx);
-        self.message_channel = Python::with_gil(|py| {
+        self.message_channel = Python::attach(|py| {
             Some(
                 Py::new(
                     py,
@@ -122,7 +122,7 @@ impl Actor for WebSocketConnector {
 
 impl Clone for WebSocketConnector {
     fn clone(&self) -> Self {
-        let task_locals_clone = Python::with_gil(|py| self.task_locals.clone_ref(py));
+        let task_locals_clone = Python::attach(|py| self.task_locals.clone_ref(py));
 
         Self {
             id: self.id,
@@ -131,7 +131,7 @@ impl Clone for WebSocketConnector {
             registry_addr: self.registry_addr.clone(),
             query_params: self.query_params.clone(),
             message_sender: self.message_sender.clone(),
-            message_channel: Python::with_gil(|py| {
+            message_channel: Python::attach(|py| {
                 self.message_channel.as_ref().map(|c| c.clone_ref(py))
             }),
         }
