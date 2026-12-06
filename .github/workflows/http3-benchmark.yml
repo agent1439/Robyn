@@ -1,0 +1,79 @@
+name: HTTP/3 Performance Benchmark
+
+on:
+  push:
+    branches:
+      - "ai/http3-free-threaded"
+    paths:
+      - "src/**"
+      - "benchmark_http3.sh"
+      - "benchmarks/http3_benchmark_app.py"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".github/workflows/http3-benchmark.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: http3-benchmark-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  benchmark:
+    name: TCP vs HTTP/3 throughput and latency
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install HTTP/3-enabled load generator
+        run: |
+          cargo install oha --version 1.16.0 --features http3 --locked --jobs 2
+          oha --version
+          oha --help | grep -E "HTTP version.*3|0.9, 1.0, 1.1, 2, 3"
+
+      - name: Build and install Robyn
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install .
+          python -c "import robyn; print('Robyn', robyn.__version__)"
+
+      - name: Run matched TCP and HTTP/3 benchmarks
+        env:
+          REQUESTS: "10000"
+          CONCURRENCY: "64"
+          WORKERS: "2"
+          HTTP3_WORKERS: "2"
+          CPU_ITERATIONS: "20000"
+          OHA_WORKERS: "2"
+        run: |
+          {
+            echo "Commit: ${GITHUB_SHA}"
+            echo "Runner: ${RUNNER_OS} / ${RUNNER_ARCH}"
+            echo "CPU count: $(nproc)"
+            echo "Rust: $(rustc --version)"
+            echo "oha: $(oha --version)"
+            echo
+          } | tee http3-benchmark.txt
+          ./benchmark_http3.sh 2>&1 | tee -a http3-benchmark.txt
+
+      - name: Upload benchmark results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: http3-benchmark-${{ github.sha }}
+          path: http3-benchmark.txt
+          if-no-files-found: warn
+          retention-days: 30
