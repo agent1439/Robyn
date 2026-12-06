@@ -1472,18 +1472,24 @@ fn response_to_http3(status: u16, headers: &Headers, cookies: &Cookies) -> http:
     };
     let mut builder = http::Response::builder().status(status);
 
-    // HTTP/2 and HTTP/3 forbid connection-specific headers.
-    for (name, value) in headers.multi_items() {
+    // Iterate the underlying multimap directly. `multi_items()` clones every
+    // name/value into a temporary Vec for each response; avoid that allocation
+    // and validate each header name only once, regardless of duplicate values.
+    for entry in headers.headers.iter() {
+        let name = entry.key();
         if matches!(
             name.as_str(),
             "connection" | "keep-alive" | "proxy-connection" | "transfer-encoding" | "upgrade"
         ) {
             continue;
         }
-        if http::header::HeaderName::from_bytes(name.as_bytes()).is_ok()
-            && http::header::HeaderValue::from_str(&value).is_ok()
-        {
-            builder = builder.header(name, value);
+        let Ok(header_name) = http::header::HeaderName::from_bytes(name.as_bytes()) else {
+            continue;
+        };
+        for value in entry.value() {
+            if let Ok(header_value) = http::header::HeaderValue::from_str(value) {
+                builder = builder.header(header_name.clone(), header_value);
+            }
         }
     }
 
