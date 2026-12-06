@@ -53,6 +53,19 @@ impl CachedResponse {
         }
     }
 
+    /// Borrow the cached headers needed by the HTTP/3 adapter without allocating.
+    /// Global headers are baked into the cache at startup when middleware is absent;
+    /// excluded paths must emit only the route-specific prefix.
+    #[inline(always)]
+    pub(crate) fn headers_for_http3(&self, include_global_headers: bool) -> &[(String, String)] {
+        let end = if include_global_headers {
+            self.headers.len()
+        } else {
+            self.route_header_count
+        };
+        &self.headers[..end]
+    }
+
     #[inline(always)]
     pub fn to_http_response(&self) -> HttpResponse {
         let mut builder = HttpResponseBuilder::new(self.status);
@@ -140,6 +153,35 @@ impl Router<Response, HttpMethod> for ConstRouter {
             resp.headers.set(k.clone(), v.clone());
         }
         Some(resp)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn http3_cached_header_view_can_exclude_baked_global_headers() {
+        let mut response_headers = Headers::new(None);
+        response_headers.set("x-route".to_owned(), "route-value".to_owned());
+        let response = Response {
+            status_code: 200,
+            response_type: "text".to_owned(),
+            headers: response_headers,
+            description: b"cached".to_vec(),
+            file_path: None,
+            cookies: Cookies::new(),
+        };
+        let mut cached = CachedResponse::from_response(&response);
+
+        let mut headers_with_global = cached.headers.as_ref().clone();
+        headers_with_global.push(("x-global".to_owned(), "global-value".to_owned()));
+        cached.headers = Arc::new(headers_with_global);
+
+        assert_eq!(cached.headers_for_http3(false).len(), 1);
+        assert_eq!(cached.headers_for_http3(false)[0].0, "x-route");
+        assert_eq!(cached.headers_for_http3(true).len(), 2);
+        assert_eq!(cached.headers_for_http3(true)[1].0, "x-global");
     }
 }
 

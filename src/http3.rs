@@ -1055,18 +1055,6 @@ async fn handle_request(
         }
     }
 
-    // Match the TCP request adapter's multipart semantics: Python receives
-    // decoded form_data/files and the body contains the concatenated part data.
-    let (body, form_data, files) = match parse_multipart_form(request.headers(), &body) {
-        Ok(Some(parsed)) => parsed,
-        Ok(None) => (body, HashMap::new(), HashMap::new()),
-        Err(error) => {
-            warn!("Invalid HTTP/3 multipart request: {error:#}");
-            send_empty_http3_response(stream, http::StatusCode::BAD_REQUEST).await?;
-            return Ok(());
-        }
-    };
-
     let method = request.method().as_str().to_owned();
     let http_method = match HttpMethod::from_token(&method) {
         Ok(method) => method,
@@ -1077,6 +1065,40 @@ async fn handle_request(
                 .unwrap();
             stream.send_response(response).await?;
             stream.finish().await?;
+            return Ok(());
+        }
+    };
+
+    // Match the TCP server's cached-constant route fast path. With no middleware,
+    // these responses are fully precomputed at startup, including global headers.
+    // Bypass Request construction, ContextVars, Python dispatch and response
+    // conversion; Bytes and header storage remain shared across requests.
+    if !middleware_router.has_any_middleware() {
+        let path = request.uri().path();
+        if let Some(cached) = const_router.get_cached_route(&http_method, path) {
+            let include_global_headers = !excluded_response_headers_paths
+                .as_ref()
+                .as_ref()
+                .is_some_and(|paths| paths.contains(path));
+            send_cached_response(
+                stream,
+                &cached,
+                http_method == HttpMethod::HEAD,
+                include_global_headers,
+            )
+            .await?;
+            return Ok(());
+        }
+    }
+
+    // Match the TCP request adapter's multipart semantics: Python receives
+    // decoded form_data/files and the body contains the concatenated part data.
+    let (body, form_data, files) = match parse_multipart_form(request.headers(), &body) {
+        Ok(Some(parsed)) => parsed,
+        Ok(None) => (body, HashMap::new(), HashMap::new()),
+        Err(error) => {
+            warn!("Invalid HTTP/3 multipart request: {error:#}");
+            send_empty_http3_response(stream, http::StatusCode::BAD_REQUEST).await?;
             return Ok(());
         }
     };
@@ -1356,6 +1378,39 @@ fn request_body_exceeds_limit(headers: &http::HeaderMap, max_payload_size: usize
 
 fn response_body_forbidden(status: u16, head_request: bool) -> bool {
     head_request || (100..200).contains(&status) || matches!(status, 204 | 205 | 304)
+}
+
+async fn send_cached_response(
+    stream: &mut H3RequestStream,
+    cached: &crate::routers::const_router::CachedResponse,
+    head_request: bool,
+    include_global_headers: bool,
+) -> Result<()> {
+    let status = match http::StatusCode::from_u16(cached.status.as_u16()) {
+        Ok(status) if (200..=599).contains(&status.as_u16()) => status,
+        _ => http::StatusCode::INTERNAL_SERVER_ERROR,
+    };
+    let mut builder = http::Response::builder().status(status);
+    for (name, value) in cached.headers_for_http3(include_global_headers) {
+        if matches!(
+            name.as_str(),
+            "connection" | "keep-alive" | "proxy-connection" | "transfer-encoding" | "upgrade"
+        ) {
+            continue;
+        }
+        if http::header::HeaderName::from_bytes(name.as_bytes()).is_ok()
+            && http::header::HeaderValue::from_str(value).is_ok()
+        {
+            builder = builder.header(name, value);
+        }
+    }
+
+    stream.send_response(builder.body(())?).await?;
+    if !response_body_forbidden(status.as_u16(), head_request) && !cached.body.is_empty() {
+        stream.send_data(cached.body.clone()).await?;
+    }
+    stream.finish().await?;
+    Ok(())
 }
 
 async fn send_response(
