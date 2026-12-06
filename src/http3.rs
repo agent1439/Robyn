@@ -494,52 +494,64 @@ async fn serve_webtransport_session(
             accepted = session.accept_bi() => {
                 match accepted {
                     Ok(Some(resolver)) => {
-                        match resolver.resolve().await {
-                            Ok(AcceptedBi::BidiStream(id, stream)) if id == session_id => {
-                                let (send, recv) = h3::quic::BidiStream::split(stream);
-                                if channels.bidirectional_tx.try_send((send, recv)).is_err() {
-                                    warn!("Dropping WebTransport bidirectional stream: handler event queue is full");
+                        // Reading the initial stream frame can block. Resolve
+                        // it independently so a peer that opens an incomplete
+                        // stream cannot stall datagrams or other streams.
+                        let bidirectional_tx = channels.bidirectional_tx.clone();
+                        let router = Arc::clone(&router);
+                        let const_router = Arc::clone(&const_router);
+                        let middleware_router = Arc::clone(&middleware_router);
+                        let global_request_headers = Arc::clone(&global_request_headers);
+                        let global_response_headers = Arc::clone(&global_response_headers);
+                        let excluded = excluded_response_headers_paths.clone();
+                        let task_locals = Arc::clone(&task_locals);
+                        let request_slots = Arc::clone(&request_slots);
+                        tokio::spawn(async move {
+                            match resolver.resolve().await {
+                                Ok(AcceptedBi::BidiStream(id, stream)) if id == session_id => {
+                                    let (send, recv) = h3::quic::BidiStream::split(stream);
+                                    if bidirectional_tx.try_send((send, recv)).is_err() {
+                                        warn!("Dropping WebTransport bidirectional stream: handler event queue is full");
+                                    }
                                 }
+                                Ok(AcceptedBi::BidiStream(_, _)) => {
+                                    warn!("Ignoring WebTransport stream for an unregistered session id");
+                                }
+                                Ok(AcceptedBi::Request(request, mut stream)) => {
+                                    let permit = match Arc::clone(&request_slots).try_acquire_owned() {
+                                        Ok(permit) => permit,
+                                        Err(_) => {
+                                            if let Err(error) = send_empty_http3_response(
+                                                &mut stream,
+                                                http::StatusCode::SERVICE_UNAVAILABLE,
+                                            ).await {
+                                                warn!("Failed to reject overloaded HTTP/3 request: {error}");
+                                            }
+                                            return;
+                                        }
+                                    };
+                                    tokio::spawn(async move {
+                                        let _permit = permit;
+                                        if let Err(error) = handle_request(
+                                            request,
+                                            &mut stream,
+                                            remote_address,
+                                            max_payload_size,
+                                            router,
+                                            const_router,
+                                            middleware_router,
+                                            global_request_headers,
+                                            global_response_headers,
+                                            excluded,
+                                            task_locals,
+                                        ).await {
+                                            warn!("HTTP/3 request inside WebTransport connection failed: {error:#}");
+                                        }
+                                    });
+                                }
+                                Err(error) => warn!("Failed to resolve WebTransport bidirectional stream: {error}"),
                             }
-                            Ok(AcceptedBi::BidiStream(_, _)) => {
-                                warn!("Ignoring WebTransport stream for an unregistered session id");
-                            }
-                            Ok(AcceptedBi::Request(request, mut stream)) => {
-                                let permit = match Arc::clone(&request_slots).try_acquire_owned() {
-                                    Ok(permit) => permit,
-                                    Err(_) => {
-                                        send_empty_http3_response(&mut stream, http::StatusCode::SERVICE_UNAVAILABLE).await?;
-                                        continue;
-                                    }
-                                };
-                                let router = Arc::clone(&router);
-                                let const_router = Arc::clone(&const_router);
-                                let middleware_router = Arc::clone(&middleware_router);
-                                let global_request_headers = Arc::clone(&global_request_headers);
-                                let global_response_headers = Arc::clone(&global_response_headers);
-                                let excluded = excluded_response_headers_paths.clone();
-                                let task_locals = Arc::clone(&task_locals);
-                                tokio::spawn(async move {
-                                    let _permit = permit;
-                                    if let Err(error) = handle_request(
-                                        request,
-                                        &mut stream,
-                                        remote_address,
-                                        max_payload_size,
-                                        router,
-                                        const_router,
-                                        middleware_router,
-                                        global_request_headers,
-                                        global_response_headers,
-                                        excluded,
-                                        task_locals,
-                                    ).await {
-                                        warn!("HTTP/3 request inside WebTransport connection failed: {error:#}");
-                                    }
-                                });
-                            }
-                            Err(error) => warn!("Failed to resolve WebTransport bidirectional stream: {error}"),
-                        }
+                        });
                     }
                     Ok(None) => break,
                     Err(error) => {
