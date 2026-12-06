@@ -302,10 +302,15 @@ async fn serve_connection(
     let mut pending_requests = tokio::task::JoinSet::new();
     let pending_request_slots =
         Arc::new(Semaphore::new(MAX_PENDING_HTTP3_REQUEST_HEADERS));
+    let mut accepting_requests = true;
 
     loop {
+        if !accepting_requests && pending_requests.is_empty() {
+            break;
+        }
+
         tokio::select! {
-            accepted = connection.accept() => {
+            accepted = connection.accept(), if accepting_requests => {
                 match accepted.context("HTTP/3 request accept failed")? {
                     Some(resolver) => {
                         let permit = match Arc::clone(&pending_request_slots).try_acquire_owned() {
@@ -319,20 +324,20 @@ async fn serve_connection(
                             }
                         };
                         pending_requests.spawn(async move {
-                            let _permit = permit;
-                            resolver.resolve_request().await
+                            let result = resolver.resolve_request().await;
+                            (permit, result)
                         });
                     }
-                    None => break,
+                    None => accepting_requests = false,
                 }
             }
             completed = pending_requests.join_next(), if !pending_requests.is_empty() => {
                 let Some(completed) = completed else {
                     continue;
                 };
-                let (request, mut stream) = match completed {
-                    Ok(Ok(request)) => request,
-                    Ok(Err(error)) => {
+                let (pending_permit, (request, mut stream)) = match completed {
+                    Ok((permit, Ok(request))) => (permit, request),
+                    Ok((_permit, Err(error))) => {
                         warn!("Failed to decode HTTP/3 request headers: {error}");
                         continue;
                     }
@@ -343,6 +348,7 @@ async fn serve_connection(
                         continue;
                     }
                 };
+                drop(pending_permit);
 
                 let is_webtransport = h3_webtransport::server::is_webtransport_request(&request);
 
@@ -393,9 +399,9 @@ async fn serve_connection(
                     let mut accepted_requests = pending_requests;
                     tokio::spawn(async move {
                         while let Some(completed) = accepted_requests.join_next().await {
-                            let (request, mut stream) = match completed {
-                                Ok(Ok(request)) => request,
-                                Ok(Err(error)) => {
+                            let (pending_permit, (request, mut stream)) = match completed {
+                                Ok((permit, Ok(request))) => (permit, request),
+                                Ok((_permit, Err(error))) => {
                                     warn!("Failed to resolve a concurrent HTTP/3 request: {error}");
                                     continue;
                                 }
@@ -406,6 +412,7 @@ async fn serve_connection(
                                     continue;
                                 }
                             };
+                            drop(pending_permit);
 
                             // Only one WebTransport session is supported per
                             // QUIC connection. A second CONNECT is not an
@@ -556,11 +563,8 @@ async fn serve_connection(
         }
     }
 
-    // The connection's accept stream closed. Drop pending resolvers and let
-    // their request streams release their resources before returning.
-    pending_requests.abort_all();
-    while pending_requests.join_next().await.is_some() {}
-
+    // The connection's accept stream closed and all already accepted
+    // request resolvers have been drained by the loop above.
     Ok(())
 }
 
