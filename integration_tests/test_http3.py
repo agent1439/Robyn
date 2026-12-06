@@ -163,7 +163,10 @@ def _make_http3_protocol():
                 "kind": "sync",
             }:
                 raise AssertionError(
-                    f"ordinary HTTP/3 request failed during WebTransport: {status}, {body!r}"
+                    (
+                        "ordinary HTTP/3 request failed during WebTransport: "
+                        f"{status}, {body!r}"
+                    )
                 )
 
             # Open a client-initiated bidirectional WebTransport stream and
@@ -218,8 +221,13 @@ def _make_http3_protocol():
             datagram = await asyncio.wait_for(
                 self.webtransport_datagrams[session_id].get(), timeout=10
             )
-            if not isinstance(datagram, DatagramReceived) or datagram.data != b"echo:ping":
-                raise AssertionError(f"unexpected WebTransport datagram response: {datagram!r}")
+            if (
+                not isinstance(datagram, DatagramReceived)
+                or datagram.data != b"echo:ping"
+            ):
+                raise AssertionError(
+                    f"unexpected WebTransport datagram response: {datagram!r}"
+                )
 
             self.webtransport_streams.pop(session_id, None)
             self.webtransport_datagrams.pop(session_id, None)
@@ -321,7 +329,8 @@ async def _exercise_http3(port: int):
                         b"\r\n"
                         b"robyn\r\n"
                         b"--RobynBoundary\r\n"
-                        b'Content-Disposition: form-data; name="upload"; filename="hello.txt"\r\n'
+                        b'Content-Disposition: form-data; name="upload"; '
+                        b'filename="hello.txt"\r\n'
                         b"Content-Type: text/plain\r\n"
                         b"\r\n"
                         b"hello file\r\n"
@@ -391,7 +400,9 @@ async def _exercise_http3(port: int):
             if os.environ.get("ROBYN_HTTP3_EXPECT_FREE_THREADED") == "1":
                 # The aioquic client may run on standard CPython while this
                 # process launches the free-threaded Robyn server.
-                assert all(info["gil_disabled_build"] is True for info in parallel_infos)
+                assert all(
+                    info["gil_disabled_build"] is True for info in parallel_infos
+                )
                 assert all(info["gil_enabled"] is False for info in parallel_infos)
             # Both streams belong to the same QUIC connection and must execute
             # their synchronous Python handlers on distinct native threads.
@@ -410,7 +421,9 @@ def test_native_http3_handles_multiplexed_requests_and_streaming():
             stderr=subprocess.DEVNULL,
         )
     except (OSError, subprocess.CalledProcessError):
-        pytest.skip("aioquic is not installed in the selected HTTP/3 client interpreter")
+        pytest.skip(
+            "aioquic is not installed in the selected HTTP/3 client interpreter"
+        )
 
     repo_root = Path(__file__).resolve().parents[1]
     app_file = Path(__file__).with_name("http3_smoke_app.py")
@@ -444,7 +457,9 @@ def test_native_http3_handles_multiplexed_requests_and_streaming():
             while time.monotonic() < deadline:
                 if process.poll() is not None:
                     log_file.seek(0)
-                    raise AssertionError(f"HTTP/3 test server exited early:\n{log_file.read()}")
+                    raise AssertionError(
+                        f"HTTP/3 test server exited early:\n{log_file.read()}"
+                    )
                 try:
                     with urllib.request.urlopen(
                         f"http://127.0.0.1:{port}/sync", timeout=1
