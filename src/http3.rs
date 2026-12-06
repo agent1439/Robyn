@@ -37,11 +37,7 @@ use crate::{
     },
     server::dispatch_request,
     types::{
-        cookie::Cookies,
-        headers::Headers,
-        request::Request,
-        response::ResponseType,
-        HttpMethod,
+        cookie::Cookies, headers::Headers, request::Request, response::ResponseType, HttpMethod,
     },
     webtransport::{PyWebTransportSession, WebTransportCommand, WebTransportSessionChannels},
 };
