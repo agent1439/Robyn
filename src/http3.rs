@@ -38,6 +38,7 @@ use crate::{
 };
 
 const ALPN_H3: &[u8] = b"h3";
+const MAX_HTTP3_HEADER_LIST_SIZE: u64 = 64 * 1024;
 
 /// Start the HTTP/3 listener in this process without blocking the Python event loop.
 #[allow(clippy::too_many_arguments)]
@@ -239,7 +240,10 @@ async fn serve_connection(
 ) -> Result<()> {
     let remote_address = quic_connection.remote_address();
     let transport = H3QuinnConnection::new(quic_connection);
-    let builder = h3::server::builder();
+    let mut builder = h3::server::builder();
+    // Bound decoded header memory independently of the request body limit.
+    // The upstream h3 default is intentionally very large for generic users.
+    builder.max_field_section_size(MAX_HTTP3_HEADER_LIST_SIZE);
     // Extended CONNECT and WebTransport are not advertised until sessions are implemented.
     let mut connection = builder.build(transport).await.context("failed to initialize HTTP/3 connection")?;
 
@@ -341,7 +345,17 @@ async fn handle_request(
         return Ok(());
     }
 
-    let mut body = Vec::new();
+    // Honor a valid bounded Content-Length hint to avoid repeated Vec
+    // growth for the common case. Never trust the header beyond the already
+    // enforced maximum request-body size.
+    let body_capacity = request
+        .headers()
+        .get(http::header::CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<usize>().ok())
+        .filter(|length| *length <= max_payload_size)
+        .unwrap_or(0);
+    let mut body = Vec::with_capacity(body_capacity);
     while let Some(mut chunk) = stream.recv_data().await.context("failed to read HTTP/3 request body")? {
         let bytes = chunk.copy_to_bytes(chunk.remaining());
         if body.len().saturating_add(bytes.len()) > max_payload_size {
@@ -541,4 +555,56 @@ fn next_python_chunk(generator: Py<PyAny>) -> Option<(Vec<u8>, Py<PyAny>)> {
             None
         }
     })
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn response_removes_connection_specific_headers_and_preserves_duplicates() {
+        let mut headers = Headers::new(None);
+        headers.append("x-trace-id".to_owned(), "first".to_owned());
+        headers.append("x-trace-id".to_owned(), "second".to_owned());
+        headers.set("connection".to_owned(), "close".to_owned());
+        headers.set("transfer-encoding".to_owned(), "chunked".to_owned());
+        headers.set("content-type".to_owned(), "application/json".to_owned());
+
+        let response = response_to_http3(200, &headers, &Cookies::new());
+
+        assert_eq!(response.status(), http::StatusCode::OK);
+        assert!(response.headers().get(http::header::CONNECTION).is_none());
+        assert!(response.headers().get(http::header::TRANSFER_ENCODING).is_none());
+        assert_eq!(
+            response.headers().get_all("x-trace-id").iter().count(),
+            2
+        );
+        assert_eq!(
+            response.headers().get(http::header::CONTENT_TYPE).unwrap(),
+            "application/json"
+        );
+    }
+
+    #[test]
+    fn response_encoder_rejects_informational_and_invalid_status_codes() {
+        let headers = Headers::new(None);
+        let cookies = Cookies::new();
+
+        for status in [0, 99, 100, 103, 199, 600, u16::MAX] {
+            let response = response_to_http3(status, &headers, &cookies);
+            assert_eq!(
+                response.status(),
+                http::StatusCode::INTERNAL_SERVER_ERROR,
+                "status {status} must not be encoded as a final HTTP/3 response"
+            );
+        }
+    }
+
+    #[test]
+    fn response_encoder_preserves_valid_empty_status_responses() {
+        let headers = Headers::new(None);
+        let response = response_to_http3(204, &headers, &Cookies::new());
+        assert_eq!(response.status(), http::StatusCode::NO_CONTENT);
+    }
 }
