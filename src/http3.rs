@@ -87,7 +87,11 @@ pub(crate) fn start(
 
             let setup_tx = ready_tx.clone();
             let max_in_flight_requests = workers.max(1).saturating_mul(128);
-            let result = runtime.block_on(serve(
+            // Python awaitables may produce !Send futures. Keep their HTTP/3
+            // dispatch tasks on a LocalSet while Tokio's worker and blocking
+            // pools continue to handle Send I/O work and synchronous handlers.
+            let local = tokio::task::LocalSet::new();
+            let result = runtime.block_on(local.run_until(serve(
                 host,
                 port,
                 certfile,
@@ -102,7 +106,7 @@ pub(crate) fn start(
                 excluded_response_headers_paths,
                 task_locals,
                 setup_tx,
-            ));
+            )));
 
             if let Err(error) = result {
                 let message = format!("HTTP/3 server stopped: {error:#}");
@@ -227,7 +231,7 @@ async fn serve(
         let webtransport_slots = Arc::clone(&webtransport_slots);
         let task_locals = Arc::clone(&task_locals);
 
-        tokio::spawn(async move {
+        tokio::task::spawn_local(async move {
             let _connection_permit = connection_permit;
             let connection = match incoming.await {
                 Ok(connection) => connection,
@@ -402,7 +406,7 @@ async fn serve_connection(
                     let pending_task_locals = Arc::clone(&task_locals);
                     let pending_slots = Arc::clone(&request_slots);
                     let mut accepted_requests = pending_requests;
-                    tokio::spawn(async move {
+                    tokio::task::spawn_local(async move {
                         while let Some(completed) = accepted_requests.join_next().await {
                             let (pending_permit, (request, mut stream)) = match completed {
                                 Ok((permit, Ok(request))) => (permit, request),
@@ -457,7 +461,7 @@ async fn serve_connection(
                             let excluded = pending_excluded_headers.clone();
                             let task_locals = Arc::clone(&pending_task_locals);
 
-                            tokio::spawn(async move {
+                            tokio::task::spawn_local(async move {
                                 let _permit = permit;
                                 if let Err(error) = handle_request(
                                     request,
@@ -545,7 +549,7 @@ async fn serve_connection(
                 let excluded_response_headers_paths = excluded_response_headers_paths.clone();
                 let task_locals = Arc::clone(&task_locals);
 
-                tokio::spawn(async move {
+                tokio::task::spawn_local(async move {
                     let _permit = permit;
                     if let Err(error) = handle_request(
                         request,
@@ -725,7 +729,7 @@ async fn serve_webtransport_session(
                         let excluded = excluded_response_headers_paths.clone();
                         let task_locals = Arc::clone(&task_locals);
                         let request_slots = Arc::clone(&request_slots);
-                        tokio::spawn(async move {
+                        tokio::task::spawn_local(async move {
                             let _handoff_permit = handoff_permit;
                             match resolver.resolve().await {
                                 Ok(AcceptedBi::BidiStream(id, stream)) if id == session_id => {
@@ -761,7 +765,7 @@ async fn serve_webtransport_session(
                                             return;
                                         }
                                     };
-                                    tokio::spawn(async move {
+                                    tokio::task::spawn_local(async move {
                                         let _permit = permit;
                                         if let Err(error) = handle_request(
                                             request,
