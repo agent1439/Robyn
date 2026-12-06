@@ -108,6 +108,10 @@ async def transport(session: WebTransportSession):
 
 A WebTransport handler can also use `request.webtransport`. A session remains alive for the lifetime of its handler; return from the handler closes the session. The current h3-webtransport integration is experimental and accepts one WebTransport session per QUIC connection. Interoperability must be checked with clients compatible with the draft version implemented by the underlying h3-webtransport crate.
 
+### Single-process and free-threaded execution
+
+Robyn runs the application in one OS process. `workers` controls native TCP server threads, while `http3_workers` controls the separate QUIC runtime's threads. On a free-threaded CPython build such as `3.15.2t`, synchronous `def` route handlers can execute Python code in parallel on these native workers. `async def` handlers run on Robyn's shared asyncio loop; they provide I/O concurrency, but CPU-heavy Python code inside one coroutine still occupies that event loop while it runs. Avoid oversubscribing worker counts on CPU-constrained machines, and measure throughput and CPU use on the target workload.
+
 ### 🏃 Run your code
 
 Simply run the app.py file you created. You will then have access to a server on the `localhost:8080`, that you can request from an other program. Robyn provides several options to customize your web server.
@@ -175,7 +179,8 @@ python --version
 
 - Under active development!
 - A single-process multithreaded Rust runtime
-- Native HTTP/3 over QUIC (opt-in, TLS certificate required)
+- Native HTTP/3 over QUIC and experimental WebTransport (opt-in, TLS certificate required)
+- Free-threaded CPython support (experimental target on the working branch)
 - Extensible
 - A simple API
 - Sync and Async Function Support
