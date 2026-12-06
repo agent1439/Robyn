@@ -96,7 +96,14 @@ def _make_http3_protocol():
                 if queue is not None:
                     queue.put_nowait(event)
 
-        async def request(self, port: int, path: str, method: str = "GET", body: bytes = b""):
+        async def request(
+            self,
+            port: int,
+            path: str,
+            method: str = "GET",
+            body: bytes = b"",
+            content_type: bytes = b"text/plain",
+        ):
             stream_id = self._quic.get_next_available_stream_id()
             queue = asyncio.Queue()
             self.responses[stream_id] = queue
@@ -110,7 +117,7 @@ def _make_http3_protocol():
                 headers.extend(
                     [
                         (b"content-length", str(len(body)).encode()),
-                        (b"content-type", b"text/plain"),
+                        (b"content-type", content_type),
                     ]
                 )
             self.http.send_headers(
@@ -169,6 +176,24 @@ async def _exercise_http3(port: int):
                     method="POST",
                     body=b"request-body-over-http3",
                 ),
+                client.request(
+                    port,
+                    "/multipart",
+                    method="POST",
+                    body=(
+                        b"--RobynBoundary\r\n"
+                        b'Content-Disposition: form-data; name="username"\r\n'
+                        b"\r\n"
+                        b"robyn\r\n"
+                        b"--RobynBoundary\r\n"
+                        b'Content-Disposition: form-data; name="upload"; filename="hello.txt"\r\n'
+                        b"Content-Type: text/plain\r\n"
+                        b"\r\n"
+                        b"hello file\r\n"
+                        b"--RobynBoundary--\r\n"
+                    ),
+                    content_type=b"multipart/form-data; boundary=RobynBoundary",
+                ),
                 client.request(port, "/stream"),
             )
 
@@ -180,7 +205,8 @@ async def _exercise_http3(port: int):
         sync_status, sync_body = responses[0]
         async_status, async_body = responses[1]
         echo_status, echo_body = responses[2]
-        stream_status, stream_body = responses[3]
+        multipart_status, multipart_response = responses[3]
+        stream_status, stream_body = responses[4]
 
         assert sync_status == 200
         assert json.loads(sync_body) == {"protocol": "HTTP/3", "kind": "sync"}
@@ -190,6 +216,11 @@ async def _exercise_http3(port: int):
         assert json.loads(echo_body) == {
             "body": "request-body-over-http3",
             "query": "quic",
+        }
+        assert multipart_status == 200
+        assert json.loads(multipart_response) == {
+            "username": "robyn",
+            "file": "hello file",
         }
         assert stream_status == 200
         assert stream_body == b"robyn-http3-stream"

@@ -25,6 +25,15 @@ def echo_route(request):
     }
 
 
+@app.post("/multipart")
+def multipart_route(request):
+    upload = request.files.get("hello.txt")
+    return {
+        "username": request.form_data.get("username"),
+        "file": upload.decode("utf-8") if upload is not None else None,
+    }
+
+
 @app.get("/stream")
 def streaming_route():
     def chunks():
