@@ -176,6 +176,31 @@ def _make_http3_protocol():
                     f"unexpected WebTransport stream response: {bytes(stream_data)!r}"
                 )
 
+            # Exercise both client-initiated and server-initiated unidirectional
+            # streams, in addition to the bidirectional stream above.
+            incoming_uni_id = self.http.create_webtransport_stream(
+                session_id, is_unidirectional=True
+            )
+            self._quic.send_stream_data(
+                incoming_uni_id, b"hello over unidirectional", end_stream=True
+            )
+            self.transmit()
+
+            uni_data = bytearray()
+            while True:
+                event = await asyncio.wait_for(stream_queue.get(), timeout=10)
+                if isinstance(event, WebTransportStreamDataReceived):
+                    # QUIC stream IDs ending in 0b11 are server-initiated uni streams.
+                    if event.stream_id % 4 != 3:
+                        continue
+                    uni_data.extend(event.data)
+                    if event.stream_ended:
+                        break
+            if bytes(uni_data) != b"HELLO OVER UNIDIRECTIONAL":
+                raise AssertionError(
+                    f"unexpected WebTransport uni response: {bytes(uni_data)!r}"
+                )
+
             # The session-scoped datagram is unreliable at the QUIC layer.
             self.http.send_datagram(session_id, b"ping")
             self.transmit()

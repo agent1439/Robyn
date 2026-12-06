@@ -65,6 +65,12 @@ async def webtransport_route(webtransport: WebTransportSession):
     await stream.write(message.upper())
     await stream.finish()
 
+    incoming_uni = await webtransport.accept_uni()
+    uni_message = await incoming_uni.read()
+    outgoing_uni = await webtransport.open_uni()
+    await outgoing_uni.write(uni_message.upper())
+    await outgoing_uni.finish()
+
     datagram = await webtransport.recv_datagram()
     await webtransport.send_datagram(b"echo:" + datagram)
 
