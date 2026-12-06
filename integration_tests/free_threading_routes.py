@@ -1,6 +1,7 @@
 """Dedicated single-process test app for free-threaded handler concurrency."""
 
 import os
+import sys
 import threading
 
 from robyn import Robyn
@@ -36,7 +37,11 @@ def parallel_cpu_handler():
 
         with lock:
             peak = peak_active_handlers
-        return {"peak_active_handlers": peak, "checksum": checksum}
+        return {
+            "gil_enabled": sys._is_gil_enabled(),
+            "peak_active_handlers": peak,
+            "checksum": checksum,
+        }
     finally:
         with lock:
             active_handlers -= 1
