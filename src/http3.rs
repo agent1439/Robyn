@@ -1429,7 +1429,33 @@ async fn send_cached_response(
         _ => http::StatusCode::INTERNAL_SERVER_ERROR,
     };
     let mut wire_response = http::Response::builder().status(status).body(())?;
-    for (name, value) in cached.headers_for_http3(include_global_headers) {
+    let cached_headers = cached.headers_for_http3(include_global_headers);
+
+    // The const-route encoder prevalidates headers once at startup. Still
+    // enforce the complete HTTP/3 hop-by-hop rules at send time, because
+    // Connection tokens can nominate a field added later by global headers
+    // (or a route field nominated by a global Connection header).
+    let connection_tokens: HashSet<String> = cached_headers
+        .iter()
+        .filter(|(name, _)| name == http::header::CONNECTION)
+        .flat_map(|(_, value)| value.to_str().unwrap_or("").split(',').map(str::trim))
+        .filter(|token| !token.is_empty())
+        .map(str::to_ascii_lowercase)
+        .collect();
+
+    for (name, value) in cached_headers {
+        if matches!(
+            name.as_str(),
+            "connection"
+                | "keep-alive"
+                | "proxy-connection"
+                | "transfer-encoding"
+                | "upgrade"
+                | "te"
+        ) || connection_tokens.contains(name.as_str())
+        {
+            continue;
+        }
         wire_response
             .headers_mut()
             .append(name.clone(), value.clone());
@@ -1757,6 +1783,46 @@ mod tests {
             response.headers().get("x-end-to-end").unwrap(),
             "kept"
         );
+    }
+
+    #[test]
+    fn cached_response_header_filter_applies_connection_tokens_across_all_headers() {
+        let headers = vec![
+            (
+                http::header::CONNECTION,
+                http::HeaderValue::from_static("x-route, x-global"),
+            ),
+            (
+                http::header::HeaderName::from_static("x-route"),
+                http::HeaderValue::from_static("route"),
+            ),
+            (
+                http::header::HeaderName::from_static("x-global"),
+                http::HeaderValue::from_static("global"),
+            ),
+            (
+                http::header::HeaderName::from_static("x-safe"),
+                http::HeaderValue::from_static("safe"),
+            ),
+        ];
+        let connection_tokens: HashSet<String> = headers
+            .iter()
+            .filter(|(name, _)| name == http::header::CONNECTION)
+            .flat_map(|(_, value)| value.to_str().unwrap().split(',').map(str::trim))
+            .map(str::to_ascii_lowercase)
+            .collect();
+        let forwarded: Vec<_> = headers
+            .iter()
+            .filter(|(name, _)| {
+                !matches!(
+                    name.as_str(),
+                    "connection" | "keep-alive" | "proxy-connection" | "transfer-encoding" | "upgrade" | "te"
+                ) && !connection_tokens.contains(name.as_str())
+            })
+            .map(|(name, _)| name.as_str())
+            .collect();
+
+        assert_eq!(forwarded, vec!["x-safe"]);
     }
 
     #[test]
