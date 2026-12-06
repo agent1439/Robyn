@@ -109,9 +109,11 @@ impl Server {
         let global_response_headers = Arc::clone(&self.global_response_headers);
         let directories = Arc::clone(&self.directories);
 
+        // Reuse the loop created and installed by the Python launcher.
+        // HTTP/3 captures TaskLocals for this same loop before Server.start()
+        // is entered, so creating a second loop here would strand its tasks.
         let asyncio = _py.import("asyncio")?;
-        let event_loop = asyncio.call_method0("new_event_loop")?;
-        asyncio.call_method1("set_event_loop", (event_loop.clone(),))?;
+        let event_loop = asyncio.call_method0("get_event_loop")?;
 
         let startup_handler = self.startup_handler.clone();
         let shutdown_handler = self.shutdown_handler.clone();

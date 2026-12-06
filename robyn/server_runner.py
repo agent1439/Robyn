@@ -115,9 +115,9 @@ def run_server(
     logger.info("Press Ctrl + C to stop")
 
     try:
+        # Server.start() owns the asyncio loop lifecycle and returns when
+        # that loop is stopped. Do not start the same loop a second time.
         server.start(socket, workers)
-        # Keep the historical lifecycle if Server.start() returns normally.
-        asyncio.get_event_loop().run_forever()
     except KeyboardInterrupt:
         logger.info("Terminating server!!", bold=True)
     finally:
