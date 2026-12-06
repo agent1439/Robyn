@@ -66,9 +66,14 @@ async def webtransport_route(webtransport: WebTransportSession):
     await stream.finish()
 
     incoming_uni = await webtransport.accept_uni()
-    uni_message = await incoming_uni.read()
+    uni_message = bytearray()
+    while True:
+        chunk = await incoming_uni.read()
+        if not chunk:
+            break
+        uni_message.extend(chunk)
     outgoing_uni = await webtransport.open_uni()
-    await outgoing_uni.write(uni_message.upper())
+    await outgoing_uni.write(bytes(uni_message).upper())
     await outgoing_uni.finish()
 
     datagram = await webtransport.recv_datagram()
