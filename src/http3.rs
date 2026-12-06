@@ -185,6 +185,11 @@ async fn serve(
 
     log::info!("HTTP/3 listening on https://{address} (UDP)");
     let request_slots = Arc::new(Semaphore::new(max_in_flight_requests.max(1)));
+    // WebTransport sessions are long-lived and must not consume the same
+    // permits as short-lived HTTP requests, otherwise a handful of sessions
+    // could starve the ordinary HTTP/3 request pool on a small server.
+    let max_webtransport_sessions = (max_in_flight_requests / 8).max(1);
+    let webtransport_slots = Arc::new(Semaphore::new(max_webtransport_sessions));
     let _ = ready_tx.send(Ok(()));
 
     while let Some(incoming) = endpoint.accept().await {
@@ -195,6 +200,7 @@ async fn serve(
         let global_response_headers = Arc::clone(&global_response_headers);
         let excluded_response_headers_paths = excluded_response_headers_paths.clone();
         let request_slots = Arc::clone(&request_slots);
+        let webtransport_slots = Arc::clone(&webtransport_slots);
 
         tokio::spawn(async move {
             let connection = match incoming.await {
@@ -216,6 +222,7 @@ async fn serve(
                 excluded_response_headers_paths,
                 Arc::clone(&task_locals),
                 request_slots,
+                webtransport_slots,
             )
             .await
             {
@@ -239,6 +246,7 @@ async fn serve_connection(
     excluded_response_headers_paths: Option<Vec<String>>,
     task_locals: Arc<TaskLocals>,
     request_slots: Arc<Semaphore>,
+    webtransport_slots: Arc<Semaphore>,
 ) -> Result<()> {
     let remote_address = quic_connection.remote_address();
     let transport = H3QuinnConnection::new(quic_connection);
@@ -298,10 +306,21 @@ async fn serve_connection(
 
                 let is_webtransport = h3_webtransport::server::is_webtransport_request(&request);
 
-                let permit = match Arc::clone(&request_slots).try_acquire_owned() {
+                // Long-lived WebTransport sessions have their own bounded
+                // capacity and do not consume the short-request permits.
+                let permit = if is_webtransport {
+                    Arc::clone(&webtransport_slots).try_acquire_owned()
+                } else {
+                    Arc::clone(&request_slots).try_acquire_owned()
+                };
+                let permit = match permit {
                     Ok(permit) => permit,
                     Err(_) => {
-                        send_empty_http3_response(&mut stream, http::StatusCode::SERVICE_UNAVAILABLE).await?;
+                        send_empty_http3_response(
+                            &mut stream,
+                            http::StatusCode::SERVICE_UNAVAILABLE,
+                        )
+                        .await?;
                         continue;
                     }
                 };
