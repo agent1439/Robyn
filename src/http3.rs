@@ -256,110 +256,142 @@ async fn serve_connection(
         .max_buffered_extension_streams(64);
     let mut connection = builder.build(transport).await.context("failed to initialize HTTP/3 connection")?;
 
-    while let Some(resolver) = connection.accept().await.context("HTTP/3 request accept failed")? {
-        // Resolve only the request headers in the accept loop. This is needed
-        // to distinguish WebTransport CONNECT from ordinary HTTP/3 requests.
-        // Body reads and Python dispatch still run on independent stream tasks.
-        let (request, mut stream) = match resolver.resolve_request().await {
-            Ok(request) => request,
-            Err(error) => {
-                warn!("Failed to decode HTTP/3 request headers: {error}");
-                continue;
-            }
-        };
+    // Resolve multiple request headers concurrently. A slow/incomplete
+    // request stream must not block accepting later streams or processing
+    // connection control traffic (including QUIC/HTTP3 flow-control updates).
+    let mut pending_requests = tokio::task::JoinSet::new();
 
-        let is_webtransport = request.method() == http::Method::CONNECT
-            && request.extensions().get::<h3::ext::Protocol>()
-                == Some(&h3::ext::Protocol::WEB_TRANSPORT);
-
-        let permit = match Arc::clone(&request_slots).try_acquire_owned() {
-            Ok(permit) => permit,
-            Err(_) => {
-                send_empty_http3_response(&mut stream, http::StatusCode::SERVICE_UNAVAILABLE).await?;
-                continue;
-            }
-        };
-
-        if is_webtransport {
-            let path = request.uri().path();
-            let route_path = if path.len() > 1 && path.ends_with('/') {
-                &path[..path.len() - 1]
-            } else {
-                path
-            };
-            if router.get_route(&HttpMethod::CONNECT, route_path).is_none() {
-                send_empty_http3_response(&mut stream, http::StatusCode::NOT_FOUND).await?;
-                continue;
-            }
-
-            // Build the Python request before transferring ownership of the
-            // HTTP/3 connection into h3-webtransport's session driver.
-            let (session_handle, channels) = PyWebTransportSession::new();
-            let py_session: Py<PyAny> = Python::attach(|py| {
-                Py::new(py, session_handle).map(|session| session.into_any())
-            })?;
-            let python_request = webtransport_request(
-                request.clone(),
-                remote_address,
-                &global_request_headers,
-                py_session,
-            );
-
-            let session = match H3WebTransportSession::accept(request, stream, connection).await {
-                Ok(session) => session,
-                Err(error) => {
-                    warn!("WebTransport session negotiation failed: {error}");
-                    return Ok(());
+    loop {
+        tokio::select! {
+            accepted = connection.accept() => {
+                match accepted.context("HTTP/3 request accept failed")? {
+                    Some(resolver) => {
+                        pending_requests.spawn(async move { resolver.resolve_request().await });
+                    }
+                    None => break,
                 }
-            };
-
-            return serve_webtransport_session(
-                session,
-                channels,
-                permit,
-                python_request,
-                remote_address,
-                max_payload_size,
-                router,
-                const_router,
-                middleware_router,
-                global_response_headers,
-                excluded_response_headers_paths,
-                Arc::clone(&task_locals),
-                request_slots,
-            )
-            .await;
-        }
-
-        let router = Arc::clone(&router);
-        let const_router = Arc::clone(&const_router);
-        let middleware_router = Arc::clone(&middleware_router);
-        let global_request_headers = Arc::clone(&global_request_headers);
-        let global_response_headers = Arc::clone(&global_response_headers);
-        let excluded_response_headers_paths = excluded_response_headers_paths.clone();
-        let task_locals = Arc::clone(&task_locals);
-
-        tokio::spawn(async move {
-            let _permit = permit;
-            if let Err(error) = handle_request(
-                request,
-                &mut stream,
-                remote_address,
-                max_payload_size,
-                router,
-                const_router,
-                middleware_router,
-                global_request_headers,
-                global_response_headers,
-                excluded_response_headers_paths,
-                task_locals,
-            )
-            .await
-            {
-                warn!("HTTP/3 request failed: {error:#}");
             }
-        });
+            completed = pending_requests.join_next(), if !pending_requests.is_empty() => {
+                let Some(completed) = completed else {
+                    continue;
+                };
+                let (request, mut stream) = match completed {
+                    Ok(Ok(request)) => request,
+                    Ok(Err(error)) => {
+                        warn!("Failed to decode HTTP/3 request headers: {error}");
+                        continue;
+                    }
+                    Err(error) => {
+                        if !error.is_cancelled() {
+                            warn!("HTTP/3 request resolver task failed: {error}");
+                        }
+                        continue;
+                    }
+                };
+
+                let is_webtransport = request.method() == http::Method::CONNECT
+                    && request.extensions().get::<h3::ext::Protocol>()
+                        == Some(&h3::ext::Protocol::WEB_TRANSPORT);
+
+                let permit = match Arc::clone(&request_slots).try_acquire_owned() {
+                    Ok(permit) => permit,
+                    Err(_) => {
+                        send_empty_http3_response(&mut stream, http::StatusCode::SERVICE_UNAVAILABLE).await?;
+                        continue;
+                    }
+                };
+
+                if is_webtransport {
+                    let path = request.uri().path();
+                    let route_path = if path.len() > 1 && path.ends_with('/') {
+                        &path[..path.len() - 1]
+                    } else {
+                        path
+                    };
+                    if router.get_route(&HttpMethod::CONNECT, route_path).is_none() {
+                        send_empty_http3_response(&mut stream, http::StatusCode::NOT_FOUND).await?;
+                        continue;
+                    }
+
+                    // A WebTransport session takes ownership of the HTTP/3
+                    // connection driver. Cancel and drain request resolvers
+                    // that were accepted concurrently before transferring it.
+                    pending_requests.abort_all();
+                    while pending_requests.join_next().await.is_some() {}
+
+                    let (session_handle, channels) = PyWebTransportSession::new();
+                    let py_session: Py<PyAny> = Python::attach(|py| {
+                        Py::new(py, session_handle).map(|session| session.into_any())
+                    })?;
+                    let python_request = webtransport_request(
+                        request.clone(),
+                        remote_address,
+                        &global_request_headers,
+                        py_session,
+                    );
+
+                    let session = match H3WebTransportSession::accept(request, stream, connection).await {
+                        Ok(session) => session,
+                        Err(error) => {
+                            warn!("WebTransport session negotiation failed: {error}");
+                            return Ok(());
+                        }
+                    };
+
+                    return serve_webtransport_session(
+                        session,
+                        channels,
+                        permit,
+                        python_request,
+                        remote_address,
+                        max_payload_size,
+                        router,
+                        const_router,
+                        middleware_router,
+                        global_response_headers,
+                        excluded_response_headers_paths,
+                        Arc::clone(&task_locals),
+                        request_slots,
+                    )
+                    .await;
+                }
+
+                let router = Arc::clone(&router);
+                let const_router = Arc::clone(&const_router);
+                let middleware_router = Arc::clone(&middleware_router);
+                let global_request_headers = Arc::clone(&global_request_headers);
+                let global_response_headers = Arc::clone(&global_response_headers);
+                let excluded_response_headers_paths = excluded_response_headers_paths.clone();
+                let task_locals = Arc::clone(&task_locals);
+
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    if let Err(error) = handle_request(
+                        request,
+                        &mut stream,
+                        remote_address,
+                        max_payload_size,
+                        router,
+                        const_router,
+                        middleware_router,
+                        global_request_headers,
+                        global_response_headers,
+                        excluded_response_headers_paths,
+                        task_locals,
+                    )
+                    .await
+                    {
+                        warn!("HTTP/3 request failed: {error:#}");
+                    }
+                });
+            }
+        }
     }
+
+    // The connection's accept stream closed. Drop pending resolvers and let
+    // their request streams release their resources before returning.
+    pending_requests.abort_all();
+    while pending_requests.join_next().await.is_some() {}
 
     Ok(())
 }
