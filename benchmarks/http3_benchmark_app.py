@@ -24,6 +24,11 @@ def sync_response():
     return {"ok": True, "kind": "sync"}
 
 
+@app.get("/const", const=True)
+def const_response():
+    return {"ok": True, "kind": "const"}
+
+
 @app.get("/cpu")
 def cpu_response():
     # A stable CPU-bound workload. The checksum prevents this from becoming

@@ -118,6 +118,7 @@ run_pair() {
 }
 
 run_pair sync
+run_pair const
 run_pair cpu
 run_pair async
 
