@@ -19,7 +19,10 @@ use log::{error, warn};
 use pyo3::{prelude::*, types::PyBytes};
 use quinn::{crypto::rustls::QuicServerConfig, Endpoint, ServerConfig as QuinnServerConfig};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
-use tokio::runtime::Builder as RuntimeBuilder;
+use tokio::{
+    runtime::Builder as RuntimeBuilder,
+    sync::Semaphore,
+};
 use pyo3_async_runtimes::TaskLocals;
 
 use crate::{
@@ -45,6 +48,7 @@ pub(crate) fn start(
     keyfile: String,
     workers: usize,
     max_payload_size: usize,
+    max_in_flight_requests: usize,
     router: Arc<HttpRouter>,
     const_router: Arc<ConstRouter>,
     middleware_router: Arc<MiddlewareRouter>,
@@ -52,6 +56,7 @@ pub(crate) fn start(
     global_response_headers: Arc<Headers>,
     excluded_response_headers_paths: Option<Vec<String>>,
     task_locals: Arc<TaskLocals>,
+    request_slots: Arc<Semaphore>,
 ) -> Result<()> {
     // Report listener setup synchronously to Python. The QUIC runtime remains
     // on its own native thread, but app.start() only succeeds once TLS is
@@ -76,12 +81,14 @@ pub(crate) fn start(
             };
 
             let setup_tx = ready_tx.clone();
+            let max_in_flight_requests = workers.max(1).saturating_mul(128);
             let result = runtime.block_on(serve(
                 host,
                 port,
                 certfile,
                 keyfile,
                 max_payload_size,
+                max_in_flight_requests,
                 router,
                 const_router,
                 middleware_router,
@@ -174,6 +181,7 @@ async fn serve(
         .with_context(|| format!("failed to bind HTTP/3 UDP socket to {address}"))?;
 
     log::info!("HTTP/3 listening on https://{address} (UDP)");
+    let request_slots = Arc::new(Semaphore::new(max_in_flight_requests.max(1)));
     let _ = ready_tx.send(Ok(()));
 
     while let Some(incoming) = endpoint.accept().await {
@@ -183,6 +191,7 @@ async fn serve(
         let global_request_headers = Arc::clone(&global_request_headers);
         let global_response_headers = Arc::clone(&global_response_headers);
         let excluded_response_headers_paths = excluded_response_headers_paths.clone();
+        let request_slots = Arc::clone(&request_slots);
 
         tokio::spawn(async move {
             let connection = match incoming.await {
@@ -203,6 +212,7 @@ async fn serve(
                 global_response_headers,
                 excluded_response_headers_paths,
                 Arc::clone(&task_locals),
+                request_slots,
             )
             .await
             {
@@ -238,9 +248,19 @@ async fn serve_connection(
         let middleware_router = Arc::clone(&middleware_router);
         let global_request_headers = Arc::clone(&global_request_headers);
         let global_response_headers = Arc::clone(&global_response_headers);
+        // Apply backpressure before spawning another stream task. The
+        // semaphore is shared across every QUIC connection, bounding total
+        // in-flight request handling to 128 per configured HTTP/3 worker.
+        let permit = request_slots
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| anyhow!("HTTP/3 request semaphore was closed"))?;
+
         let excluded_response_headers_paths = excluded_response_headers_paths.clone();
 
         tokio::spawn(async move {
+            let _permit = permit;
             let (request, mut stream) = match resolver.resolve_request().await {
                 Ok(request) => request,
                 Err(error) => {
