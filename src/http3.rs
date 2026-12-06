@@ -20,6 +20,7 @@ use pyo3::{prelude::*, types::PyBytes};
 use quinn::{crypto::rustls::QuicServerConfig, Endpoint, ServerConfig as QuinnServerConfig};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use tokio::runtime::Builder as RuntimeBuilder;
+use pyo3_async_runtimes::TaskLocals;
 
 use crate::{
     routers::{const_router::ConstRouter, http_router::HttpRouter, middleware_router::MiddlewareRouter},
@@ -50,6 +51,7 @@ pub(crate) fn start(
     global_request_headers: Arc<Headers>,
     global_response_headers: Arc<Headers>,
     excluded_response_headers_paths: Option<Vec<String>>,
+    task_locals: Arc<TaskLocals>,
 ) -> Result<()> {
     thread::Builder::new()
         .name("robyn-http3".to_owned())
@@ -78,6 +80,7 @@ pub(crate) fn start(
                 global_request_headers,
                 global_response_headers,
                 excluded_response_headers_paths,
+                task_locals,
             )) {
                 error!("HTTP/3 server stopped: {error:#}");
             }
@@ -131,6 +134,7 @@ async fn serve(
     global_request_headers: Arc<Headers>,
     global_response_headers: Arc<Headers>,
     excluded_response_headers_paths: Option<Vec<String>>,
+    task_locals: Arc<TaskLocals>,
 ) -> Result<()> {
     let address = format!("{host}:{port}")
         .to_socket_addrs()
@@ -169,6 +173,7 @@ async fn serve(
                 global_request_headers,
                 global_response_headers,
                 excluded_response_headers_paths,
+                Arc::clone(&task_locals),
             )
             .await
             {
@@ -190,6 +195,7 @@ async fn serve_connection(
     global_request_headers: Arc<Headers>,
     global_response_headers: Arc<Headers>,
     excluded_response_headers_paths: Option<Vec<String>>,
+    task_locals: Arc<TaskLocals>,
 ) -> Result<()> {
     let remote_address = quic_connection.remote_address();
     let transport = H3QuinnConnection::new(quic_connection);
@@ -233,6 +239,7 @@ async fn serve_connection(
                 global_request_headers,
                 global_response_headers,
                 excluded_response_headers_paths,
+                Arc::clone(&task_locals),
             )
             .await
             {
@@ -258,6 +265,7 @@ async fn handle_request(
     global_request_headers: Arc<Headers>,
     global_response_headers: Arc<Headers>,
     excluded_response_headers_paths: Option<Vec<String>>,
+    task_locals: Arc<TaskLocals>,
 ) -> Result<()> {
     let mut body = Vec::new();
     while let Some(mut chunk) = stream.recv_data().await.context("failed to read HTTP/3 request body")? {
@@ -314,14 +322,21 @@ async fn handle_request(
         Some(Default::default()),
     );
 
-    let response = dispatch_request(
-        request,
-        http_method,
-        router,
-        const_router,
-        middleware_router,
-        global_response_headers,
-        excluded_response_headers_paths,
+    // The QUIC runtime uses different Tokio workers from Robyn's TCP server.
+    // Carry the Python asyncio loop and context explicitly into each HTTP/3
+    // request so sync/async handlers and ContextVars behave identically.
+    let locals = Python::with_gil(|py| task_locals.clone_ref(py));
+    let response = pyo3_async_runtimes::tokio::scope_local(
+        locals,
+        dispatch_request(
+            request,
+            http_method,
+            router,
+            const_router,
+            middleware_router,
+            global_response_headers,
+            excluded_response_headers_paths,
+        ),
     )
     .await;
 

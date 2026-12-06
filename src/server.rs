@@ -329,6 +329,7 @@ impl Server {
     #[pyo3(signature = (host, port, certfile, keyfile, workers=1))]
     pub fn start_http3(
         &self,
+        py: Python,
         host: String,
         port: u16,
         certfile: String,
@@ -341,6 +342,11 @@ impl Server {
         {
             return Ok(());
         }
+
+        let asyncio = py.import("asyncio")?;
+        let event_loop = asyncio.call_method0("get_event_loop")?;
+        let task_locals = pyo3_async_runtimes::TaskLocals::new(event_loop).copy_context(py)?;
+        let task_locals = Arc::new(task_locals);
 
         let max_payload_size = env::var(MAX_PAYLOAD_SIZE)
             .unwrap_or(DEFAULT_MAX_PAYLOAD_SIZE.to_string())
@@ -365,6 +371,7 @@ impl Server {
             Arc::clone(&self.global_request_headers),
             Arc::clone(&self.global_response_headers),
             self.excluded_response_headers_paths.clone(),
+            task_locals,
         )
         .map_err(|error| PyRuntimeError::new_err(format!("Failed to start HTTP/3: {error:#}")))
     }
