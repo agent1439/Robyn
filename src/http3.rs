@@ -40,7 +40,7 @@ use crate::{
         cookie::Cookies,
         headers::Headers,
         request::Request,
-        response::{Response, ResponseType},
+        response::ResponseType,
         HttpMethod,
     },
     webtransport::{PyWebTransportSession, WebTransportCommand, WebTransportSessionChannels},
@@ -1153,7 +1153,7 @@ async fn handle_request(
             let include_global_headers = !excluded_response_headers_paths
                 .as_ref()
                 .as_ref()
-                .is_some_and(|paths| paths.contains(path));
+                .is_some_and(|paths| paths.iter().any(|excluded| excluded.as_str() == path));
             send_cached_response(
                 stream,
                 &cached,
