@@ -988,6 +988,10 @@ class Robyn(BaseRobyn):
             raise ValueError("HTTP/3 requires both certfile and keyfile (PEM TLS certificate and private key)")
         if not http3 and (certfile or keyfile or http3_port is not None):
             raise ValueError("certfile, keyfile, and http3_port require http3=True")
+        if http3:
+            udp_port = port if http3_port is None else http3_port
+            if not isinstance(udp_port, int) or isinstance(udp_port, bool) or not 1 <= udp_port <= 65535:
+                raise ValueError("HTTP/3 UDP port must be an integer between 1 and 65535")
 
         if _check_port:
             while self.is_port_in_use(port):

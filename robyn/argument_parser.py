@@ -82,7 +82,7 @@ class Config:
             dest="fast",
             action="store_true",
             default=False,
-            help="Fast mode. It sets the optimal values for processes, workers and log level. However, you can override them.",
+            help="Fast mode. It tunes native HTTP worker threads and log level; Robyn always runs in one process.",
         )
 
         args, unknown_args = parser.parse_known_args()

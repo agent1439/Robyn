@@ -1,67 +1,33 @@
 export const description =
-  'On this page, we’ll dive into the different conversation endpoints you can use to manage conversations programmatically.'
+  'How Robyn handles concurrent requests in a single process.'
 
-## Multiprocess Execution
+## Single-process multithreaded execution
 
-Batman wondered about the behaviour of variables in a Robyn multiprocessing environment.
+Robyn runs as one operating-system process. Its Rust HTTP runtime uses native worker threads to handle requests concurrently; it does not create Python worker processes or distribute sockets across a process pool.
 
-Robyn reassured that it can indeed support them! i.e, handlers can be dispatched to multiple threads.
+On a conventional GIL-enabled CPython build, CPU-bound Python code is still constrained by the GIL. On a free-threaded CPython build, compatible native dependencies and thread-safe application code can allow synchronous Python handlers to execute in parallel on separate native threads. Async handlers continue to use the application's asyncio event loop.
 
-Any variable used in a multiprocessing environment is shared across multiple processes.
+### Protect shared mutable state
 
-Whilst using multithreading in Robyn, the variables are not protected from multiple threads access by default.
+Handlers can run concurrently. Protect shared mutable state with normal thread synchronization primitives such as `threading.Lock`; do not use `multiprocessing.Value` for state shared by threads in the same process.
 
-<Row>
-<Col>
+```python
+from threading import Lock
 
-If one needs a variable to be protected within a process, while accessing it from different threads, one can use <a href="https://docs.python.org/3/library/multiprocessing.html#multiprocessing.Value">`multiprocessing.Value`</a> for achieving the required protection.
+from robyn import Robyn
 
-</Col>
-  <Col sticky>
+app = Robyn(__file__)
+count = 0
+count_lock = Lock()
 
-    <CodeGroup title="Request" tag="GET" label="/hello_world">
+@app.get("/")
+def index():
+    global count
+    with count_lock:
+        count += 1
+        return {"count": count}
 
-    ```python
-        import threading
-        import time
-        from multiprocessing import Value
+app.start(workers=4)
+```
 
-        from robyn import Robyn, Request
-
-        app = Robyn(__file__)
-
-        count: Value = Value("i", 0)
-
-        def counter():
-            while True:
-                count.value += 1
-                time.sleep(0.2)
-                print(count.value, "added 1")
-
-        @app.get("/")
-        def index(request: Request):
-            return f"{count.value}"
-
-        threading.Thread(target=counter, daemon=True).start()
-
-        app.start()
-    ```
-
-    </CodeGroup>
-  </Col>
-</Row>
----
-
-
-## What's next?
-
-
-Batman wondered if it was possible to use Rust directly from Robyn's codebase.
-
-Robyn showed him the path.
-
-[Using Rust Directly](/documentation/en/api_reference/using_rust_directly)
-
-
-
-
+The `workers` setting controls native HTTP worker threads. It does not create additional operating-system processes.

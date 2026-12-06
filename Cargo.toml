@@ -39,13 +39,12 @@ actix-multipart = "0.6.1"
 parking_lot = "0.12.3"
 crossbeam-channel = "0.5"
 
-# Native HTTP/3 over QUIC. h3-quinn enables HTTP/3 datagram plumbing so that
-# WebTransport support can use the same QUIC connection in the next layer.
+# Native HTTP/3 over QUIC. Keep datagram plumbing available for a future
+# WebTransport implementation, but do not advertise it until it is implemented.
 bytes = "1"
 http = "1"
 h3 = "0.0.8"
 h3-quinn = { version = "0.0.10", features = ["datagram"] }
-h3-webtransport = "0.1.2"
 quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
 rustls = { version = "0.23", default-features = false, features = ["std", "ring"] }
 rustls-pemfile = "2"

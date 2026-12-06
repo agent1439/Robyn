@@ -608,6 +608,16 @@ class Server:
         pass
     def start(self, socket: SocketHeld, workers: int, client_timeout: int, keep_alive_timeout: int) -> None:
         pass
+    def start_http3(
+        self,
+        host: str,
+        port: int,
+        certfile: str,
+        keyfile: str,
+        workers: int = 1,
+    ) -> None:
+        """Start the native HTTP/3 + QUIC UDP listener."""
+        pass
 
 class WebSocketConnector:
     """

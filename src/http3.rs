@@ -7,7 +7,7 @@
 use std::{
     fs::File,
     io::BufReader,
-    net::{SocketAddr, ToSocketAddrs},
+    net::{IpAddr, SocketAddr, ToSocketAddrs},
     sync::Arc,
     thread,
 };
@@ -159,7 +159,12 @@ async fn serve(
     task_locals: Arc<TaskLocals>,
     ready_tx: std::sync::mpsc::SyncSender<Result<(), String>>,
 ) -> Result<()> {
-    let address = format!("{host}:{port}")
+    // Bracket IPv6 literals before appending the port.
+    let bind_address = match host.parse::<IpAddr>() {
+        Ok(IpAddr::V6(_)) => format!("[{host}]:{port}"),
+        _ => format!("{host}:{port}"),
+    };
+    let address = bind_address
         .to_socket_addrs()
         .with_context(|| format!("failed to resolve HTTP/3 bind address {host}:{port}"))?
         .next()
@@ -224,12 +229,7 @@ async fn serve_connection(
     let remote_address = quic_connection.remote_address();
     let transport = H3QuinnConnection::new(quic_connection);
     let mut builder = h3::server::builder();
-    // Extended CONNECT is enabled at the HTTP/3 layer, but WebTransport and
-    // H3 datagrams are intentionally not advertised until Robyn has a complete
-    // session/stream/datagram dispatch path. Advertising settings without
-    // implementing them would break protocol negotiation with clients.
-    builder.enable_extended_connect(true);
-
+    // Extended CONNECT and WebTransport are not advertised until sessions are implemented.
     let mut connection = builder.build(transport).await.context("failed to initialize HTTP/3 connection")?;
 
     while let Some(resolver) = connection.accept().await.context("HTTP/3 request accept failed")? {
@@ -309,6 +309,20 @@ async fn handle_request(
         }
     }
 
+    // WebTransport CONNECT requests require a session driver and must not be
+    // dispatched as ordinary HTTP routes.
+    if request.method() == http::Method::CONNECT
+        && request.extensions().get::<h3::ext::Protocol>() == Some(&h3::ext::Protocol::WEB_TRANSPORT)
+    {
+        let response = http::Response::builder()
+            .status(http::StatusCode::NOT_IMPLEMENTED)
+            .body(())
+            .unwrap();
+        stream.send_response(response).await?;
+        stream.finish().await?;
+        return Ok(());
+    }
+
     let method = request.method().as_str().to_owned();
     let http_method = match HttpMethod::from_token(&method) {
         Ok(method) => method,
@@ -360,12 +374,13 @@ async fn handle_request(
     )
     .await;
 
-    send_response(stream, response).await
+    send_response(stream, response, http_method == HttpMethod::HEAD).await
 }
 
 async fn send_response(
     stream: &mut H3RequestStream,
     response: ResponseType,
+    head_request: bool,
 ) -> Result<()> {
     match response {
         ResponseType::Standard(response) => {
@@ -375,7 +390,10 @@ async fn send_response(
                 &response.cookies,
             );
             stream.send_response(wire_response).await?;
-            if !response.description.is_empty() {
+            let body_forbidden = head_request
+                || (100..200).contains(&response.status_code)
+                || matches!(response.status_code, 204 | 304);
+            if !body_forbidden && !response.description.is_empty() {
                 stream.send_data(Bytes::from(response.description)).await?;
             }
             stream.finish().await?;
@@ -384,6 +402,14 @@ async fn send_response(
             let wire_response =
                 response_to_http3(response.status_code, &response.headers, &Cookies::new());
             stream.send_response(wire_response).await?;
+
+            let body_forbidden = head_request
+                || (100..200).contains(&response.status_code)
+                || matches!(response.status_code, 204 | 304);
+            if body_forbidden {
+                stream.finish().await?;
+                return Ok(());
+            }
 
             let mut generator = response.content_generator;
             loop {
@@ -405,7 +431,10 @@ async fn send_response(
 }
 
 fn response_to_http3(status: u16, headers: &Headers, cookies: &Cookies) -> http::Response<()> {
-    let status = http::StatusCode::from_u16(status).unwrap_or(http::StatusCode::INTERNAL_SERVER_ERROR);
+    let status = match http::StatusCode::from_u16(status) {
+        Ok(status) if status != http::StatusCode::SWITCHING_PROTOCOLS => status,
+        _ => http::StatusCode::INTERNAL_SERVER_ERROR,
+    };
     let mut builder = http::Response::builder().status(status);
 
     // HTTP/2 and HTTP/3 forbid connection-specific headers.

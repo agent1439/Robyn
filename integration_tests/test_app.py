@@ -58,3 +58,21 @@ def test_allow_cors():
     headers.set("Access-Control-Allow-Headers", "Content-Type, Authorization")
     headers.set("Access-Control-Allow-Credentials", "true")
     assert app.response_headers.get_headers() == headers.get_headers()
+
+
+def test_http3_requires_both_tls_files():
+    app = Robyn(__file__)
+    with pytest.raises(ValueError, match="requires both certfile and keyfile"):
+        app.start(http3=True, _check_port=False)
+
+
+def test_http3_tls_options_require_http3_flag():
+    app = Robyn(__file__)
+    with pytest.raises(ValueError, match="require http3=True"):
+        app.start(certfile="cert.pem", keyfile="key.pem", _check_port=False)
+
+
+def test_http3_port_must_be_valid():
+    app = Robyn(__file__)
+    with pytest.raises(ValueError, match="between 1 and 65535"):
+        app.start(http3=True, certfile="cert.pem", keyfile="key.pem", http3_port=65536, _check_port=False)

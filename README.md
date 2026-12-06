@@ -59,6 +59,31 @@ async def h(request):
 app.start(port=8080)
 ```
 
+
+### Enable HTTP/3 over QUIC
+
+Robyn can start an HTTP/3 listener alongside its existing TCP listener. HTTP/3 uses QUIC over UDP and requires a TLS certificate chain and private key in PEM format. The UDP listener defaults to the same numeric port as the TCP listener; TCP and UDP can use the same port number.
+
+```python
+from robyn import Robyn
+
+app = Robyn(__file__)
+
+@app.get("/")
+async def index():
+    return {"protocol": "HTTP/3"}
+
+app.start(
+    host="0.0.0.0",
+    port=443,
+    http3=True,
+    certfile="/etc/letsencrypt/live/example.com/fullchain.pem",
+    keyfile="/etc/letsencrypt/live/example.com/privkey.pem",
+)
+```
+
+Allow inbound UDP traffic on the HTTP/3 port in your firewall. Set `http3_port` to use a different UDP port. The HTTP/3 listener shares Robyn's route and middleware dispatcher with the TCP listener. HTTP/3 is currently opt-in; WebTransport sessions, WebTransport streams, and QUIC datagrams are not exposed by the Python API yet.
+
 ### 🏃 Run your code
 
 Simply run the app.py file you created. You will then have access to a server on the `localhost:8080`, that you can request from an other program. Robyn provides several options to customize your web server.
@@ -77,7 +102,7 @@ Robyn, a fast async web framework with a rust runtime.
 options:
   -h, --help            show this help message and exit
   --processes PROCESSES
-                        Choose the number of processes. [Default: 1]
+                        Deprecated; only 1 is accepted. Robyn runs in one process.
   --workers WORKERS     Choose the number of workers. [Default: 1]
   --dev                 Development mode. It restarts the server based on file changes.
   --log-level LOG_LEVEL
@@ -125,7 +150,8 @@ python --version
 ## 💡 Features
 
 - Under active development!
-- A multithreaded Runtime
+- A single-process multithreaded Rust runtime
+- Native HTTP/3 over QUIC (opt-in, TLS certificate required)
 - Extensible
 - A simple API
 - Sync and Async Function Support
