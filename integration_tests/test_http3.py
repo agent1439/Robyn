@@ -401,6 +401,7 @@ async def _exercise_http3(port: int):
             parallel_infos = [json.loads(body) for _, body in parallel_responses]
             assert all(info["group"] == expected_group for info in parallel_infos)
             assert all(info["thread_id"] > 0 for info in parallel_infos)
+            assert len({info["thread_id"] for info in parallel_infos}) == 2
             if os.environ.get("ROBYN_HTTP3_EXPECT_FREE_THREADED") == "1":
                 # The aioquic client may run on standard CPython while this
                 # process launches the free-threaded Robyn server.
