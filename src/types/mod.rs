@@ -50,6 +50,21 @@ impl HttpMethod {
         )
     }
 
+    pub fn from_token(method: &str) -> Result<Self, &'static str> {
+        match method {
+            "GET" => Ok(Self::GET),
+            "POST" => Ok(Self::POST),
+            "PUT" => Ok(Self::PUT),
+            "DELETE" => Ok(Self::DELETE),
+            "PATCH" => Ok(Self::PATCH),
+            "HEAD" => Ok(Self::HEAD),
+            "OPTIONS" => Ok(Self::OPTIONS),
+            "CONNECT" => Ok(Self::CONNECT),
+            "TRACE" => Ok(Self::TRACE),
+            _ => Err("Method Not Allowed"),
+        }
+    }
+
     pub fn from_actix_method(method: &actix_web::http::Method) -> Result<Self, &'static str> {
         match *method {
             actix_web::http::Method::GET => Ok(Self::GET),

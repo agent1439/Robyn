@@ -499,16 +499,39 @@ async fn index(
         Err(_) => return ResponseType::Standard(Response::method_not_allowed(None)),
     };
 
-    let mut request: Request =
-        match Request::from_actix_request(&req, payload, &global_request_headers).await {
-            Ok(r) => r,
-            Err(e) => {
-                error!("Failed to parse request for `{}`: {}", req.path(), e);
-                return ResponseType::Standard(Response::internal_server_error(None));
-            }
-        };
+    let request = match Request::from_actix_request(&req, payload, &global_request_headers).await {
+        Ok(request) => request,
+        Err(error) => {
+            error!("Failed to parse request for `{}`: {}", req.path(), error);
+            return ResponseType::Standard(Response::internal_server_error(None));
+        }
+    };
 
-    let route = format!("{}{}", req.method(), request.url.path);
+    dispatch_request(
+        request,
+        http_method,
+        Arc::clone(router.get_ref()),
+        Arc::clone(const_router.get_ref()),
+        Arc::clone(middleware_router.get_ref()),
+        Arc::clone(global_response_headers.get_ref()),
+        excluded_response_headers_paths.get_ref().clone(),
+    )
+    .await
+}
+
+/// Shared request processing for every HTTP transport. The HTTP adapters are
+/// responsible only for decoding the wire request and encoding the response;
+/// route matching, middleware, ContextVars, and Python execution live here.
+pub(crate) async fn dispatch_request(
+    mut request: Request,
+    http_method: HttpMethod,
+    router: Arc<HttpRouter>,
+    const_router: Arc<ConstRouter>,
+    middleware_router: Arc<MiddlewareRouter>,
+    global_response_headers: Arc<Headers>,
+    excluded_response_headers_paths: Option<Vec<String>>,
+) -> ResponseType {
+    let route = format!("{}{}", http_method, request.url.path);
 
     // Allocate a single `contextvars.Context` for the full request lifecycle so
     // that writes made by a `before_request` hook are visible to the route
@@ -598,7 +621,6 @@ async fn index(
     };
 
     let is_excluded = excluded_response_headers_paths
-        .get_ref()
         .as_ref()
         .is_some_and(|paths| paths.contains(&request.url.path));
 
@@ -649,6 +671,7 @@ async fn index(
     }
 
     response
+ 
 }
 
 fn get_traceback(error: &PyErr) -> String {

@@ -125,28 +125,64 @@ async fn handle_multipart(
 }
 
 impl Request {
+    /// Build a request independently of the underlying HTTP transport.
+    ///
+    /// Both the Actix (HTTP/1.1 and HTTP/2) adapter and the HTTP/3 adapter use
+    /// this constructor so that query parsing, URL normalization, global
+    /// headers, and Python request conversion remain identical.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_parts(
+        method: String,
+        scheme: String,
+        host: String,
+        path: String,
+        query_string: String,
+        mut headers: Headers,
+        body: Vec<u8>,
+        ip_addr: Option<String>,
+        global_headers: &Headers,
+        form_data: Option<HashMap<String, String>>,
+        files: Option<HashMap<String, Vec<u8>>>,
+    ) -> Self {
+        let mut query_params = QueryParams::new();
+        if !query_string.is_empty() {
+            for pair in query_string.split('&') {
+                let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+                query_params.set(key.to_owned(), value.to_owned());
+            }
+        }
+
+        headers.extend(global_headers);
+
+        let route_path = if path.ends_with('/') && path.len() > 1 {
+            &path[..path.len() - 1]
+        } else {
+            &path
+        };
+
+        Self {
+            query_params,
+            headers,
+            method,
+            path_params: HashMap::new(),
+            body,
+            url: Url::new(&scheme, &host, route_path),
+            ip_addr,
+            identity: None,
+            form_data,
+            files,
+            session: None,
+        }
+    }
+
     pub async fn from_actix_request(
         req: &HttpRequest,
         mut payload: web::Payload,
         global_headers: &Headers,
     ) -> Result<Self, Error> {
-        let mut query_params: QueryParams = QueryParams::new();
-        let mut form_data: HashMap<String, String> = HashMap::new();
-        let mut files = HashMap::new();
-
-        if !req.query_string().is_empty() {
-            let split = req.query_string().split('&');
-            for s in split {
-                let path_params = s.split_once('=').unwrap_or((s, ""));
-                let key = path_params.0.to_string();
-                let value = path_params.1.to_string();
-
-                query_params.set(key, value);
-            }
-        }
-
-        let mut headers = Headers::from_actix_headers(req.headers());
-        headers.extend(global_headers);
+        let form_data: HashMap<String, String> = HashMap::new();
+        let files = HashMap::new();
+        let headers = Headers::from_actix_headers(req.headers());
 
         let body: Vec<u8> = if headers.contains(String::from("content-type"))
             && headers
@@ -168,34 +204,21 @@ impl Request {
             body_local.freeze().to_vec()
         };
 
-        let route_path = {
-            let mut path = req.path();
-            if path.ends_with("/") && path.len() > 1 {
-                path = &path[..path.len() - 1]
-            }
-            path
-        };
-
-        let url = Url::new(
-            req.connection_info().scheme(),
-            req.connection_info().host(),
-            route_path,
-        );
         let ip_addr = req.peer_addr().map(|val| val.ip().to_string());
 
-        Ok(Self {
-            query_params,
+        Ok(Self::from_parts(
+            req.method().as_str().to_owned(),
+            req.connection_info().scheme().to_owned(),
+            req.connection_info().host().to_owned(),
+            req.path().to_owned(),
+            req.query_string().to_owned(),
             headers,
-            method: req.method().as_str().to_owned(),
-            path_params: HashMap::new(),
             body,
-            url,
             ip_addr,
-            identity: None,
-            form_data: Some(form_data),
-            files: Some(files),
-            session: None,
-        })
+            global_headers,
+            Some(form_data),
+            Some(files),
+        ))
     }
 }
 
