@@ -60,7 +60,7 @@ struct Http3ConnectionState {
     middleware_router: Arc<MiddlewareRouter>,
     global_request_headers: Arc<Headers>,
     global_response_headers: Arc<Headers>,
-    excluded_response_headers_paths: Option<Vec<String>>,
+    excluded_response_headers_paths: Arc<Option<Vec<String>>>,
     task_locals: Arc<TaskLocals>,
     request_slots: Arc<Semaphore>,
     webtransport_slots: Arc<Semaphore>,
@@ -81,7 +81,7 @@ pub(crate) fn start(
     middleware_router: Arc<MiddlewareRouter>,
     global_request_headers: Arc<Headers>,
     global_response_headers: Arc<Headers>,
-    excluded_response_headers_paths: Option<Vec<String>>,
+    excluded_response_headers_paths: Arc<Option<Vec<String>>>,
     task_locals: Arc<TaskLocals>,
 ) -> Result<()> {
     // Report listener setup synchronously to Python. The QUIC runtime remains
@@ -230,7 +230,7 @@ async fn serve(
     middleware_router: Arc<MiddlewareRouter>,
     global_request_headers: Arc<Headers>,
     global_response_headers: Arc<Headers>,
-    excluded_response_headers_paths: Option<Vec<String>>,
+    excluded_response_headers_paths: Arc<Option<Vec<String>>>,
     task_locals: Arc<TaskLocals>,
     ready_tx: std::sync::mpsc::SyncSender<Result<(), String>>,
 ) -> Result<()> {
@@ -395,7 +395,7 @@ async fn serve_connection(
     middleware_router: Arc<MiddlewareRouter>,
     global_request_headers: Arc<Headers>,
     global_response_headers: Arc<Headers>,
-    excluded_response_headers_paths: Option<Vec<String>>,
+    excluded_response_headers_paths: Arc<Option<Vec<String>>>,
     task_locals: Arc<TaskLocals>,
     request_slots: Arc<Semaphore>,
     webtransport_slots: Arc<Semaphore>,
@@ -774,7 +774,7 @@ async fn serve_webtransport_session(
     middleware_router: Arc<MiddlewareRouter>,
     global_request_headers: Arc<Headers>,
     global_response_headers: Arc<Headers>,
-    excluded_response_headers_paths: Option<Vec<String>>,
+    excluded_response_headers_paths: Arc<Option<Vec<String>>>,
     task_locals: Arc<TaskLocals>,
     request_slots: Arc<Semaphore>,
 ) -> Result<()> {
@@ -1016,7 +1016,7 @@ async fn handle_request(
     middleware_router: Arc<MiddlewareRouter>,
     global_request_headers: Arc<Headers>,
     global_response_headers: Arc<Headers>,
-    excluded_response_headers_paths: Option<Vec<String>>,
+    excluded_response_headers_paths: Arc<Option<Vec<String>>>,
     task_locals: Arc<TaskLocals>,
 ) -> Result<()> {
     // Reject a declared oversized body before receiving or allocating it.

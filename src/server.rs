@@ -126,7 +126,7 @@ impl Server {
         let startup_handler = self.startup_handler.clone();
         let shutdown_handler = self.shutdown_handler.clone();
 
-        let excluded_response_headers_paths = self.excluded_response_headers_paths.clone();
+        let excluded_response_headers_paths = Arc::new(self.excluded_response_headers_paths.clone());
         let http3_config = self.http3_config.clone();
 
         let _ = TASK_LOCALS.get_or_try_init(|| {
@@ -192,7 +192,7 @@ impl Server {
                 Arc::clone(&middleware_router),
                 Arc::clone(&global_request_headers),
                 Arc::clone(&global_response_headers),
-                excluded_response_headers_paths.clone(),
+                Arc::clone(&excluded_response_headers_paths),
                 Arc::new(task_locals.clone_ref(_py)),
             ) {
                 STARTED.store(false, Relaxed);
@@ -259,7 +259,7 @@ impl Server {
                         .app_data(web::Data::new(Arc::clone(&middleware_router)))
                         .app_data(web::Data::new(Arc::clone(&global_request_headers)))
                         .app_data(web::Data::new(Arc::clone(&global_response_headers)))
-                        .app_data(web::Data::new(excluded_response_headers_paths.clone()));
+                        .app_data(web::Data::new(Arc::clone(&excluded_response_headers_paths)));
 
                     let web_socket_map = web_socket_router.get_web_socket_map();
                     for (elem, value) in (web_socket_map.read()).iter() {
@@ -582,7 +582,7 @@ async fn index(
     middleware_router: web::Data<Arc<MiddlewareRouter>>,
     global_request_headers: web::Data<Arc<Headers>>,
     global_response_headers: web::Data<Arc<Headers>>,
-    excluded_response_headers_paths: web::Data<Option<Vec<String>>>,
+    excluded_response_headers_paths: web::Data<Arc<Option<Vec<String>>>>,
     req: HttpRequest,
 ) -> ResponseType {
     if !HttpMethod::is_supported(req.method()) {
@@ -609,7 +609,7 @@ async fn index(
         Arc::clone(const_router.get_ref()),
         Arc::clone(middleware_router.get_ref()),
         Arc::clone(global_response_headers.get_ref()),
-        excluded_response_headers_paths.get_ref().clone(),
+        Arc::clone(excluded_response_headers_paths.get_ref()),
         false,
     )
     .await
@@ -625,7 +625,7 @@ pub(crate) async fn dispatch_request(
     const_router: Arc<ConstRouter>,
     middleware_router: Arc<MiddlewareRouter>,
     global_response_headers: Arc<Headers>,
-    excluded_response_headers_paths: Option<Vec<String>>,
+    excluded_response_headers_paths: Arc<Option<Vec<String>>>,
     offload_sync_python: bool,
 ) -> ResponseType {
     let route = format!("{}{}", http_method, request.url.path);
@@ -724,6 +724,7 @@ pub(crate) async fn dispatch_request(
     };
 
     let is_excluded = excluded_response_headers_paths
+        .as_ref()
         .as_ref()
         .is_some_and(|paths| paths.contains(&request.url.path));
 
