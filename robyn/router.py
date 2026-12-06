@@ -20,7 +20,7 @@ from robyn.pydantic_support import (
     validate_pydantic_body,
 )
 from robyn.responses import FileResponse, StreamingResponse
-from robyn.robyn import FunctionInfo, Headers, HttpMethod, Identity, MiddlewareType, QueryParams, Request, Response, Url
+from robyn.robyn import FunctionInfo, Headers, HttpMethod, Identity, MiddlewareType, QueryParams, Request, Response, Url, WebTransportSession
 from robyn.types import Body, Files, FormData, IPAddress, JsonBody, Method, PathParams
 
 _logger = logging.getLogger(__name__)
@@ -250,6 +250,7 @@ class Router(BaseRouter):
                 "files": Files,
                 "ip_addr": IPAddress,
                 "identity": Identity,
+                "webtransport": WebTransportSession,
             }
 
             # Phase 1: Type-annotated request components
@@ -310,6 +311,7 @@ class Router(BaseRouter):
                 "url": request.url,
                 "ip_addr": request.ip_addr,
                 "identity": request.identity,
+                "webtransport": request.webtransport,
                 "form_data": request.form_data,
                 "files": request.files,
                 "router_dependencies": injected_dependencies["router_dependencies"],
