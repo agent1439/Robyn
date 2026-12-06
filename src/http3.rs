@@ -548,6 +548,11 @@ async fn serve_webtransport_session(
     );
     tokio::pin!(handler_future);
 
+    // Bound accepted stream handoff tasks in addition to the Python-facing
+    // mpsc queues. This prevents a slow handler from causing one Tokio task
+    // per incoming stream to accumulate without limit.
+    let bidi_handoff_slots = Arc::new(Semaphore::new(64));
+    let uni_handoff_slots = Arc::new(Semaphore::new(64));
     loop {
         tokio::select! {
             outcome = &mut closed => {
@@ -581,6 +586,16 @@ async fn serve_webtransport_session(
                         // Reading the initial stream frame can block. Resolve
                         // it independently so a peer that opens an incomplete
                         // stream cannot stall datagrams or other streams.
+                        let handoff_permit = match Arc::clone(&bidi_handoff_slots).try_acquire_owned() {
+                            Ok(permit) => permit,
+                            Err(_) => {
+                                // Dropping an unclaimed resolver abandons this
+                                // stream; never create an unbounded backlog.
+                                warn!("Refusing WebTransport bidirectional stream: handler handoff capacity exhausted");
+                                drop(resolver);
+                                continue;
+                            }
+                        };
                         let bidirectional_tx = channels.bidirectional_tx.clone();
                         let router = Arc::clone(&router);
                         let const_router = Arc::clone(&const_router);
@@ -591,6 +606,7 @@ async fn serve_webtransport_session(
                         let task_locals = Arc::clone(&task_locals);
                         let request_slots = Arc::clone(&request_slots);
                         tokio::spawn(async move {
+                            let _handoff_permit = handoff_permit;
                             match resolver.resolve().await {
                                 Ok(AcceptedBi::BidiStream(id, stream)) if id == session_id => {
                                     let (send, recv) = h3::quic::BidiStream::split(stream);
@@ -647,12 +663,19 @@ async fn serve_webtransport_session(
             accepted = session.accept_uni() => {
                 match accepted {
                     Ok(Some((id, stream))) if id == session_id => {
-                        // Do not discard reliable streams when the Python
-                        // consumer is temporarily behind. The bounded queue
-                        // applies backpressure in a separate task so datagrams
-                        // and the session-control loop keep progressing.
+                        let handoff_permit = match Arc::clone(&uni_handoff_slots).try_acquire_owned() {
+                            Ok(permit) => permit,
+                            Err(_) => {
+                                warn!("Refusing WebTransport unidirectional stream: handler handoff capacity exhausted");
+                                drop(stream);
+                                continue;
+                            }
+                        };
+                        // Do not block the session driver while handing the
+                        // reliable stream to the bounded Python event queue.
                         let unidirectional_tx = channels.unidirectional_tx.clone();
                         tokio::spawn(async move {
+                            let _handoff_permit = handoff_permit;
                             if unidirectional_tx.send(stream).await.is_err() {
                                 warn!("WebTransport handler stopped accepting unidirectional streams");
                             }
