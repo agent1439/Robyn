@@ -1,4 +1,5 @@
 import nox
+import sys
 
 
 @nox.session(python=["3.10", "3.11", "3.12", "3.13", "3.14", "3.15"])
@@ -12,6 +13,9 @@ def tests(session):
         "requests==2.28.2",
         "websocket-client==1.5.0",
     )
+    if sys.platform == "linux":
+        # Exercise the native HTTP/3 listener with a real QUIC client in Linux CI.
+        session.install("aioquic>=1.9,<2.0")
     session.run("maturin", "develop", "--release")
     session.run("pytest")
 

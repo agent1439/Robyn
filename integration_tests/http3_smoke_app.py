@@ -1,0 +1,40 @@
+"""Minimal Robyn application used by the native HTTP/3 integration test."""
+
+import os
+
+from robyn import Robyn, StreamingResponse
+
+app = Robyn(__file__)
+
+
+@app.get("/sync")
+def sync_route():
+    return {"protocol": "HTTP/3", "kind": "sync"}
+
+
+@app.get("/async")
+async def async_route():
+    return {"protocol": "HTTP/3", "kind": "async"}
+
+
+@app.get("/stream")
+def streaming_route():
+    def chunks():
+        yield b"robyn-"
+        yield b"http3-stream"
+
+    return StreamingResponse(chunks(), media_type="text/plain")
+
+
+if __name__ == "__main__":
+    app.start(
+        host="127.0.0.1",
+        port=int(os.environ["ROBYN_HTTP3_TEST_PORT"]),
+        _check_port=False,
+        http3=True,
+        http3_port=int(os.environ["ROBYN_HTTP3_TEST_PORT"]),
+        http3_workers=2,
+        certfile=os.environ["ROBYN_HTTP3_TEST_CERT"],
+        keyfile=os.environ["ROBYN_HTTP3_TEST_KEY"],
+    )
+}
