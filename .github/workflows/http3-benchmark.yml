@@ -42,7 +42,7 @@ jobs:
         run: |
           mkdir -p "$HOME/.local/bin"
           curl -fsSL https://github.com/hatoo/oha/releases/download/v1.17.0/oha-linux-amd64 -o "$HOME/.local/bin/oha"
-          echo "85c6eb980b6c8bd513b2dd96fafd8f9863249ea653606bae1ca2e3a75c43d2  $HOME/.local/bin/oha" | sha256sum --check
+          echo "85c6eb980b8c8bd513b2dd96fafd8f9863249ea653606bae1ca2e3a75c43d2  $HOME/.local/bin/oha" | sha256sum --check
           chmod +x "$HOME/.local/bin/oha"
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
           oha --version
