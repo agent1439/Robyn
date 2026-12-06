@@ -2,7 +2,7 @@
 
 on:
   push:
-    branches: [main]
+    branches: [main, "ai/http3-free-threaded"]
     paths:
       - "src/**"
       - "Cargo.toml"
