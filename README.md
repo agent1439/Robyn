@@ -110,11 +110,39 @@ async def transport(session: WebTransportSession):
     # await session.close(code=0, reason="done")
 ```
 
-A WebTransport handler can also use `request.webtransport`. A session remains alive for the lifetime of its handler; return from the handler closes the session. The HTTP/3 stack uses the `trev-h3` WebTransport fork to negotiate drafts 02, 07 and 13 (Chrome/Firefox and Safari draft families). The integration is still experimental, accepts one WebTransport session per QUIC connection, and does not implement WebTransport flow control.
+A WebTransport handler can also use `request.webtransport`. A session remains alive for the lifetime of its handler; return from the handler closes the session. The HTTP/3 stack uses the `trev-h3` 0.3.2 fork and advertises WebTransport drafts 02, 07, 13, 15 and 17. The fork's compatibility notes map draft 02 to Chrome/Firefox and drafts 07/13 to Safari 26/27; drafts 15/17 are advertised for peers that implement those newer versions.
+
+WebTransport remains experimental in this integration. The underlying implementation does not provide WebTransport flow control, so it permits one session per QUIC connection. Quinn also does not implement the `RESET_STREAM_AT` transport extension; test stream cancellation/reset behavior with the exact browsers and clients you intend to deploy before production use.
 
 ### Single-process and free-threaded execution
 
 Robyn runs the application in one OS process. `workers` controls native TCP server threads, while `http3_workers` controls the separate QUIC runtime's threads. On a free-threaded CPython build such as `3.15.2t`, synchronous `def` route handlers can execute Python code in parallel on these native workers. `async def` handlers run on Robyn's shared asyncio loop; they provide I/O concurrency, but CPU-heavy Python code inside one coroutine still occupies that event loop while it runs. Avoid oversubscribing worker counts on CPU-constrained machines, and measure throughput and CPU use on the target workload.
+
+### Benchmark TCP against HTTP/3
+
+The repository includes a small application with identical `/sync`, `/cpu`, and `/async` routes plus a script that benchmarks those routes over TCP/HTTP/1.1 and UDP/HTTP/3 in the same Robyn process. Build the working tree into your active interpreter, install an `oha` build with its HTTP/3 feature, then run:
+
+```bash
+maturin develop --release
+cargo install oha --features http3
+bash benchmark_http3.sh
+```
+
+The script generates a temporary self-signed certificate and prints whether the interpreter has `Py_GIL_DISABLED` enabled. It reports request throughput and latency for the three route types; it does not assert which protocol is faster. To keep the load generator from competing with the server for CPU, run `oha` from a separate machine when measuring server efficiency.
+
+Tune the workload with environment variables:
+
+| Variable | Default | Purpose |
+|---|---:|---|
+| `REQUESTS` | `5000` | Requests per benchmark run |
+| `CONCURRENCY` | `64` | Concurrent client requests |
+| `WORKERS` | `2` | TCP server worker threads |
+| `HTTP3_WORKERS` | `2` | QUIC runtime worker threads |
+| `CPU_ITERATIONS` | `20000` | CPU work per `/cpu` request |
+| `PORT` | `18443` | Shared TCP and UDP port |
+| `OHA_WORKERS` | `2` | Load-generator Tokio threads |
+
+Keep the hardware, interpreter build, request count, concurrency, and worker settings identical between runs. Repeat both protocols in alternating order and compare CPU utilization, memory, throughput, and latency percentiles.
 
 ### 🏃 Run your code
 
