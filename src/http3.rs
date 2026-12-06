@@ -249,14 +249,33 @@ async fn serve_connection(
         let middleware_router = Arc::clone(&middleware_router);
         let global_request_headers = Arc::clone(&global_request_headers);
         let global_response_headers = Arc::clone(&global_response_headers);
-        // Apply backpressure before spawning another stream task. The
-        // semaphore is shared across every QUIC connection, bounding total
-        // in-flight request handling to 128 per configured HTTP/3 worker.
-        let permit = request_slots
-            .clone()
-            .acquire_owned()
-            .await
-            .map_err(|_| anyhow!("HTTP/3 request semaphore was closed"))?;
+        // Bound total in-flight work across all QUIC connections without
+        // blocking this connection's accept loop. Waiting for a semaphore
+        // permit here would stop polling the HTTP/3 connection while it is
+        // saturated, delaying control frames and every later request stream.
+        // Resolve just the headers and reject overload immediately instead.
+        let permit = match Arc::clone(&request_slots).try_acquire_owned() {
+            Ok(permit) => permit,
+            Err(_) => {
+                match resolver.resolve_request().await {
+                    Ok((_request, mut stream)) => {
+                        let response = http::Response::builder()
+                            .status(http::StatusCode::SERVICE_UNAVAILABLE)
+                            .body(())
+                            .unwrap();
+                        if let Err(error) = stream.send_response(response).await {
+                            warn!("Failed to send HTTP/3 overload response: {error}");
+                            continue;
+                        }
+                        if let Err(error) = stream.finish().await {
+                            warn!("Failed to finish HTTP/3 overload response: {error}");
+                        }
+                    }
+                    Err(error) => warn!("Failed to decode overloaded HTTP/3 request: {error}"),
+                }
+                continue;
+            }
+        };
 
         let excluded_response_headers_paths = excluded_response_headers_paths.clone();
 
