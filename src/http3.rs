@@ -15,6 +15,7 @@ use std::{
 use anyhow::{anyhow, Context, Result};
 use bytes::{Buf, Bytes};
 use h3_quinn::{BidiStream as H3BidiStream, Connection as H3QuinnConnection};
+use h3_webtransport::server::{AcceptedBi, WebTransportSession as H3WebTransportSession};
 use log::{error, warn};
 use pyo3::{prelude::*, types::PyBytes};
 use quinn::{crypto::rustls::QuicServerConfig, Endpoint, ServerConfig as QuinnServerConfig};
@@ -26,8 +27,9 @@ use tokio::{
 use pyo3_async_runtimes::TaskLocals;
 
 use crate::{
-    routers::{const_router::ConstRouter, http_router::HttpRouter, middleware_router::MiddlewareRouter},
+    routers::{const_router::ConstRouter, http_router::HttpRouter, middleware_router::MiddlewareRouter, Router},
     server::dispatch_request,
+    webtransport::{PyWebTransportSession, WebTransportCommand, WebTransportSessionChannels},
     types::{
         cookie::Cookies,
         headers::Headers,
@@ -242,57 +244,103 @@ async fn serve_connection(
     let transport = H3QuinnConnection::new(quic_connection);
     let mut builder = h3::server::builder();
     // Bound decoded header memory independently of the request body limit.
-    // The upstream h3 default is intentionally very large for generic users.
     builder.max_field_section_size(MAX_HTTP3_HEADER_LIST_SIZE);
-    // Extended CONNECT and WebTransport are not advertised until sessions are implemented.
+    // WebTransport is negotiated through HTTP/3 SETTINGS and requires both
+    // extended CONNECT and HTTP datagrams. Advertise a conservative single
+    // session per QUIC connection; separate QUIC connections are concurrent.
+    builder
+        .enable_webtransport(true)
+        .enable_extended_connect(true)
+        .enable_datagram(true)
+        .max_webtransport_sessions(1)
+        .max_buffered_extension_streams(64);
     let mut connection = builder.build(transport).await.context("failed to initialize HTTP/3 connection")?;
 
     while let Some(resolver) = connection.accept().await.context("HTTP/3 request accept failed")? {
+        // Resolve only the request headers in the accept loop. This is needed
+        // to distinguish WebTransport CONNECT from ordinary HTTP/3 requests.
+        // Body reads and Python dispatch still run on independent stream tasks.
+        let (request, mut stream) = match resolver.resolve_request().await {
+            Ok(request) => request,
+            Err(error) => {
+                warn!("Failed to decode HTTP/3 request headers: {error}");
+                continue;
+            }
+        };
+
+        let is_webtransport = request.method() == http::Method::CONNECT
+            && request.extensions().get::<h3::ext::Protocol>()
+                == Some(&h3::ext::Protocol::WEB_TRANSPORT);
+
+        let permit = match Arc::clone(&request_slots).try_acquire_owned() {
+            Ok(permit) => permit,
+            Err(_) => {
+                send_empty_http3_response(&mut stream, http::StatusCode::SERVICE_UNAVAILABLE).await?;
+                continue;
+            }
+        };
+
+        if is_webtransport {
+            let path = request.uri().path();
+            let route_path = if path.len() > 1 && path.ends_with('/') {
+                &path[..path.len() - 1]
+            } else {
+                path
+            };
+            if router.get_route(&HttpMethod::CONNECT, route_path).is_none() {
+                send_empty_http3_response(&mut stream, http::StatusCode::NOT_FOUND).await?;
+                continue;
+            }
+
+            // Build the Python request before transferring ownership of the
+            // HTTP/3 connection into h3-webtransport's session driver.
+            let (session_handle, channels) = PyWebTransportSession::new();
+            let py_session: Py<PyAny> = Python::attach(|py| {
+                Py::new(py, session_handle).map(|session| session.into_any())
+            })?;
+            let python_request = webtransport_request(
+                request.clone(),
+                remote_address,
+                &global_request_headers,
+                py_session,
+            );
+
+            let session = match H3WebTransportSession::accept(request, stream, connection).await {
+                Ok(session) => session,
+                Err(error) => {
+                    warn!("WebTransport session negotiation failed: {error}");
+                    return Ok(());
+                }
+            };
+
+            return serve_webtransport_session(
+                session,
+                channels,
+                permit,
+                python_request,
+                remote_address,
+                max_payload_size,
+                router,
+                const_router,
+                middleware_router,
+                global_response_headers,
+                excluded_response_headers_paths,
+                Arc::clone(&task_locals),
+                request_slots,
+            )
+            .await;
+        }
+
         let router = Arc::clone(&router);
         let const_router = Arc::clone(&const_router);
         let middleware_router = Arc::clone(&middleware_router);
         let global_request_headers = Arc::clone(&global_request_headers);
         let global_response_headers = Arc::clone(&global_response_headers);
-        // Bound total in-flight work across all QUIC connections without
-        // blocking this connection's accept loop. Waiting for a semaphore
-        // permit here would stop polling the HTTP/3 connection while it is
-        // saturated, delaying control frames and every later request stream.
-        // Resolve just the headers and reject overload immediately instead.
-        let permit = match Arc::clone(&request_slots).try_acquire_owned() {
-            Ok(permit) => permit,
-            Err(_) => {
-                match resolver.resolve_request().await {
-                    Ok((_request, mut stream)) => {
-                        let response = http::Response::builder()
-                            .status(http::StatusCode::SERVICE_UNAVAILABLE)
-                            .body(())
-                            .unwrap();
-                        if let Err(error) = stream.send_response(response).await {
-                            warn!("Failed to send HTTP/3 overload response: {error}");
-                            continue;
-                        }
-                        if let Err(error) = stream.finish().await {
-                            warn!("Failed to finish HTTP/3 overload response: {error}");
-                        }
-                    }
-                    Err(error) => warn!("Failed to decode overloaded HTTP/3 request: {error}"),
-                }
-                continue;
-            }
-        };
-
         let excluded_response_headers_paths = excluded_response_headers_paths.clone();
+        let task_locals = Arc::clone(&task_locals);
 
         tokio::spawn(async move {
             let _permit = permit;
-            let (request, mut stream) = match resolver.resolve_request().await {
-                Ok(request) => request,
-                Err(error) => {
-                    warn!("Failed to decode HTTP/3 request: {error}");
-                    return;
-                }
-            };
-
             if let Err(error) = handle_request(
                 request,
                 &mut stream,
@@ -304,13 +352,223 @@ async fn serve_connection(
                 global_request_headers,
                 global_response_headers,
                 excluded_response_headers_paths,
-                Arc::clone(&task_locals),
+                task_locals,
             )
             .await
             {
                 warn!("HTTP/3 request failed: {error:#}");
             }
         });
+    }
+
+    Ok(())
+}
+
+async fn send_empty_http3_response(
+    stream: &mut H3RequestStream,
+    status: http::StatusCode,
+) -> Result<()> {
+    stream.send_response(http::Response::builder().status(status).body(())?).await?;
+    stream.finish().await?;
+    Ok(())
+}
+
+fn webtransport_request(
+    request: http::Request<()>,
+    remote_address: SocketAddr,
+    global_request_headers: &Headers,
+    session: Py<PyAny>,
+) -> Request {
+    let mut headers = Headers::new(None);
+    for (name, value) in request.headers() {
+        if let Ok(value) = value.to_str() {
+            headers.append(name.as_str().to_owned(), value.to_owned());
+        }
+    }
+
+    let uri = request.uri();
+    let scheme = uri.scheme_str().unwrap_or("https").to_owned();
+    let host = uri
+        .authority()
+        .map(|authority| authority.as_str().to_owned())
+        .or_else(|| headers.get(String::from("host")))
+        .unwrap_or_else(|| remote_address.ip().to_string());
+    let path_and_query = uri.path_and_query().map(|value| value.as_str()).unwrap_or("/");
+    let (path, query) = path_and_query.split_once('?').unwrap_or((path_and_query, ""));
+    let mut robyn_request = Request::from_parts(
+        http::Method::CONNECT.as_str().to_owned(),
+        scheme,
+        host,
+        path.to_owned(),
+        query.to_owned(),
+        headers,
+        Vec::new(),
+        Some(remote_address.ip().to_string()),
+        global_request_headers,
+        Some(Default::default()),
+        Some(Default::default()),
+    );
+    robyn_request.webtransport = Some(session);
+    robyn_request
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn serve_webtransport_session(
+    session: H3WebTransportSession<H3QuinnConnection, Bytes>,
+    mut channels: WebTransportSessionChannels,
+    _session_permit: tokio::sync::OwnedSemaphorePermit,
+    request: Request,
+    remote_address: SocketAddr,
+    max_payload_size: usize,
+    router: Arc<HttpRouter>,
+    const_router: Arc<ConstRouter>,
+    middleware_router: Arc<MiddlewareRouter>,
+    global_response_headers: Arc<Headers>,
+    excluded_response_headers_paths: Option<Vec<String>>,
+    task_locals: Arc<TaskLocals>,
+    request_slots: Arc<Semaphore>,
+) -> Result<()> {
+    let session_id = session.session_id();
+    let mut datagram_reader = session.datagram_reader();
+    let mut datagram_sender = session.datagram_sender();
+    let task_locals_for_request = Python::attach(|py| task_locals.clone_ref(py));
+
+    let handler_future = pyo3_async_runtimes::tokio::scope_local(
+        task_locals_for_request,
+        dispatch_request(
+            request,
+            HttpMethod::CONNECT,
+            Arc::clone(&router),
+            Arc::clone(&const_router),
+            Arc::clone(&middleware_router),
+            Arc::clone(&global_response_headers),
+            excluded_response_headers_paths.clone(),
+        ),
+    );
+    tokio::pin!(handler_future);
+
+    loop {
+        tokio::select! {
+            response = &mut handler_future => {
+                if let ResponseType::Standard(response) = response {
+                    if response.status_code >= 400 {
+                        warn!("WebTransport route completed with HTTP status {}", response.status_code);
+                    }
+                }
+                // The route handler owns the session lifetime. Dropping the
+                // session below closes the QUIC connection after it returns.
+                break;
+            }
+            accepted = session.accept_bi() => {
+                match accepted {
+                    Ok(Some(resolver)) => {
+                        match resolver.resolve().await {
+                            Ok(AcceptedBi::BidiStream(id, stream)) if id == session_id => {
+                                let (send, recv) = h3::quic::BidiStream::split(stream);
+                                if channels.bidirectional_tx.try_send((send, recv)).is_err() {
+                                    warn!("Dropping WebTransport bidirectional stream: handler event queue is full");
+                                }
+                            }
+                            Ok(AcceptedBi::BidiStream(_, _)) => {
+                                warn!("Ignoring WebTransport stream for an unregistered session id");
+                            }
+                            Ok(AcceptedBi::Request(request, mut stream)) => {
+                                let permit = match Arc::clone(&request_slots).try_acquire_owned() {
+                                    Ok(permit) => permit,
+                                    Err(_) => {
+                                        send_empty_http3_response(&mut stream, http::StatusCode::SERVICE_UNAVAILABLE).await?;
+                                        continue;
+                                    }
+                                };
+                                let router = Arc::clone(&router);
+                                let const_router = Arc::clone(&const_router);
+                                let middleware_router = Arc::clone(&middleware_router);
+                                let global_request_headers = Arc::clone(&global_request_headers);
+                                let global_response_headers = Arc::clone(&global_response_headers);
+                                let excluded = excluded_response_headers_paths.clone();
+                                let task_locals = Arc::clone(&task_locals);
+                                tokio::spawn(async move {
+                                    let _permit = permit;
+                                    if let Err(error) = handle_request(
+                                        request,
+                                        &mut stream,
+                                        remote_address,
+                                        max_payload_size,
+                                        router,
+                                        const_router,
+                                        middleware_router,
+                                        global_request_headers,
+                                        global_response_headers,
+                                        excluded,
+                                        task_locals,
+                                    ).await {
+                                        warn!("HTTP/3 request inside WebTransport connection failed: {error:#}");
+                                    }
+                                });
+                            }
+                            Err(error) => warn!("Failed to resolve WebTransport bidirectional stream: {error}"),
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(error) => {
+                        warn!("WebTransport bidirectional stream accept failed: {error}");
+                        break;
+                    }
+                }
+            }
+            accepted = session.accept_uni() => {
+                match accepted {
+                    Ok(Some((id, stream))) if id == session_id => {
+                        if channels.unidirectional_tx.try_send(stream).is_err() {
+                            warn!("Dropping WebTransport unidirectional stream: handler event queue is full");
+                        }
+                    }
+                    Ok(Some((_id, _stream))) => warn!("Ignoring WebTransport unidirectional stream for an unknown session id"),
+                    Ok(None) => break,
+                    Err(error) => {
+                        warn!("WebTransport unidirectional stream accept failed: {error}");
+                        break;
+                    }
+                }
+            }
+            datagram = datagram_reader.read_datagram() => {
+                match datagram {
+                    Ok(datagram) if datagram.stream_id() == session_id => {
+                        if channels.datagram_tx.try_send(datagram.into_payload()).is_err() {
+                            warn!("Dropping WebTransport datagram: handler event queue is full");
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(error) => {
+                        warn!("WebTransport datagram receive failed: {error}");
+                        break;
+                    }
+                }
+            }
+            command = channels.command_rx.recv() => {
+                match command {
+                    Some(WebTransportCommand::OpenBi(response)) => {
+                        let result = match session.open_bi(session_id).await {
+                            Ok(stream) => {
+                                let (send, recv) = h3::quic::BidiStream::split(stream);
+                                Ok((send, recv))
+                            }
+                            Err(error) => Err(error.to_string()),
+                        };
+                        let _ = response.send(result);
+                    }
+                    Some(WebTransportCommand::OpenUni(response)) => {
+                        let result = session.open_uni(session_id).await.map_err(|error| error.to_string());
+                        let _ = response.send(result);
+                    }
+                    Some(WebTransportCommand::SendDatagram(payload, response)) => {
+                        let result = datagram_sender.send_datagram(payload).map_err(|error| error.to_string());
+                        let _ = response.send(result);
+                    }
+                    Some(WebTransportCommand::Close) | None => break,
+                }
+            }
+        }
     }
 
     Ok(())
