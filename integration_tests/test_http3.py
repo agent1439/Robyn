@@ -274,16 +274,16 @@ async def _exercise_http3(port: int):
                     "/multipart",
                     method="POST",
                     body=(
-                        b"--RobynBoundary\\r\\n"
-                        b'Content-Disposition: form-data; name="username"\\r\\n'
-                        b"\\r\\n"
-                        b"robyn\\r\\n"
-                        b"--RobynBoundary\\r\\n"
-                        b'Content-Disposition: form-data; name="upload"; filename="hello.txt"\\r\\n'
-                        b"Content-Type: text/plain\\r\\n"
-                        b"\\r\\n"
-                        b"hello file\\r\\n"
-                        b"--RobynBoundary--\\r\\n"
+                        b"--RobynBoundary\r\n"
+                        b'Content-Disposition: form-data; name="username"\r\n'
+                        b"\r\n"
+                        b"robyn\r\n"
+                        b"--RobynBoundary\r\n"
+                        b'Content-Disposition: form-data; name="upload"; filename="hello.txt"\r\n'
+                        b"Content-Type: text/plain\r\n"
+                        b"\r\n"
+                        b"hello file\r\n"
+                        b"--RobynBoundary--\r\n"
                     ),
                     content_type=b"multipart/form-data; boundary=RobynBoundary",
                 ),
