@@ -8,6 +8,7 @@ mod io_helpers;
 mod routers;
 mod runtime;
 mod server;
+mod webtransport;
 mod shared_socket;
 mod types;
 mod websockets;
@@ -65,6 +66,8 @@ pub fn robyn(_py: Python, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<callbacks::PyErrAwaitable>()?;
     m.add_class::<callbacks::PyIterAwaitable>()?;
     m.add_class::<callbacks::PyFutureAwaitable>()?;
+    m.add_class::<webtransport::PyWebTransportSession>()?;
+    m.add_class::<webtransport::PyWebTransportStream>()?;
 
     Ok(())
 }
