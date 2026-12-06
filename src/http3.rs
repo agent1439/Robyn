@@ -23,6 +23,7 @@ use log::{error, warn};
 use pyo3::{prelude::*, types::PyBytes};
 use pyo3_async_runtimes::TaskLocals;
 use quinn::{crypto::rustls::QuicServerConfig, Endpoint, ServerConfig as QuinnServerConfig};
+use quinn_proto::TransportConfig as QuicTransportConfig;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use tokio::{
     runtime::{Builder as RuntimeBuilder, Runtime},
@@ -195,7 +196,7 @@ fn make_server_config(
     // accommodates HTTP/3 control streams and independent WebTransport streams.
     // These limits are finite to keep per-connection stream state bounded on
     // CPU- and memory-constrained servers.
-    let mut transport = quinn::TransportConfig::default();
+    let mut transport = QuicTransportConfig::default();
     transport
         .max_concurrent_bidi_streams(quinn::VarInt::from_u32(128))
         .max_concurrent_uni_streams(quinn::VarInt::from_u32(64))
