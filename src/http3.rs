@@ -187,6 +187,19 @@ fn make_server_config(
     let crypto =
         QuicServerConfig::try_from(tls).context("failed to create QUIC TLS configuration")?;
     let mut config = QuinnServerConfig::with_crypto(Arc::new(crypto));
+
+    // Make per-connection multiplexing capacity explicit and align it with the
+    // bounded HTTP/3 dispatcher. The bidirectional limit matches the maximum
+    // pending request-header resolver count. The unidirectional allowance
+    // accommodates HTTP/3 control streams and independent WebTransport streams.
+    // These limits are finite to keep per-connection stream state bounded on
+    // CPU- and memory-constrained servers.
+    let mut transport = quinn::TransportConfig::default();
+    transport
+        .max_concurrent_bidi_streams(quinn::VarInt::from_u32(128))
+        .max_concurrent_uni_streams(quinn::VarInt::from_u32(64));
+    config.transport_config(Arc::new(transport));
+
     // Bound half-open connection state as well as accepted connection tasks.
     config.max_incoming(max_incoming.max(1));
     Ok(config)
