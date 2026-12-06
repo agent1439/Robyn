@@ -268,6 +268,8 @@ async fn serve_connection(
             h3::ext::WebTransportDraft::Draft02,
             h3::ext::WebTransportDraft::Draft07,
             h3::ext::WebTransportDraft::Draft13,
+            h3::ext::WebTransportDraft::Draft15,
+            h3::ext::WebTransportDraft::Draft17,
         ]);
     let mut connection = builder.build(transport).await.context("failed to initialize HTTP/3 connection")?;
 
