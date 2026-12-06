@@ -1,8 +1,8 @@
 import pytest
 
-from robyn import ALLOW_CORS, Robyn
+from robyn import ALLOW_CORS, Robyn, WebTransportSession
 from robyn.events import Events
-from robyn.robyn import Headers
+from robyn.robyn import Headers, HttpMethod
 
 
 @pytest.mark.benchmark
@@ -76,3 +76,16 @@ def test_http3_port_must_be_valid():
     app = Robyn(__file__)
     with pytest.raises(ValueError, match="between 1 and 65535"):
         app.start(http3=True, certfile="cert.pem", keyfile="key.pem", http3_port=65536, _check_port=False)
+
+
+def test_web_transport_decorator_registers_connect_route():
+    app = Robyn(__file__)
+
+    @app.web_transport("/transport")
+    async def transport(webtransport: WebTransportSession):
+        await webtransport.recv_datagram()
+
+    route = app.router.get_routes()[-1]
+    assert route.route_type == HttpMethod.CONNECT
+    assert route.route == "/transport"
+    assert route.function.is_async is True
