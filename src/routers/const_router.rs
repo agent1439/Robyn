@@ -27,6 +27,8 @@ pub struct CachedResponse {
     pub headers: Arc<Vec<(String, String)>>,
     pub body: Bytes,
     route_header_count: usize,
+    h3_headers: Arc<Vec<(http::HeaderName, http::HeaderValue)>>,
+    h3_route_header_count: usize,
 }
 
 impl CachedResponse {
@@ -44,26 +46,63 @@ impl CachedResponse {
             }
         }
         let route_header_count = headers.len();
+        let h3_headers = Self::make_http3_headers(&headers);
+        let h3_route_header_count = h3_headers.len();
         Self {
             status: StatusCode::from_u16(response.status_code)
                 .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
             headers: Arc::new(headers),
             body: Bytes::from(response.description.clone()),
             route_header_count,
+            h3_headers: Arc::new(h3_headers),
+            h3_route_header_count,
         }
     }
 
-    /// Borrow the cached headers needed by the HTTP/3 adapter without allocating.
-    /// Global headers are baked into the cache at startup when middleware is absent;
-    /// excluded paths must emit only the route-specific prefix.
+    fn make_http3_headers(
+        headers: &[(String, String)],
+    ) -> Vec<(http::HeaderName, http::HeaderValue)> {
+        headers
+            .iter()
+            .filter(|(name, _)| {
+                !matches!(
+                    name.as_str(),
+                    "connection" | "keep-alive" | "proxy-connection" | "transfer-encoding" | "upgrade"
+                )
+            })
+            .filter_map(|(name, value)| {
+                Some((
+                    http::HeaderName::from_bytes(name.as_bytes()).ok()?,
+                    http::HeaderValue::from_str(value).ok()?,
+                ))
+            })
+            .collect()
+    }
+
+    fn append_global_headers(&mut self, extra_headers: &[(String, String)]) {
+        let mut combined = self.headers.as_ref().clone();
+        combined.extend(extra_headers.iter().cloned());
+        self.headers = Arc::new(combined);
+
+        let mut h3_combined = self.h3_headers.as_ref().clone();
+        h3_combined.extend(Self::make_http3_headers(extra_headers));
+        self.h3_headers = Arc::new(h3_combined);
+    }
+
+    /// Borrow the prevalidated HTTP/3 header list without allocating or parsing
+    /// header names/values on the request hot path. Global headers are baked in
+    /// at startup; excluded paths receive only the route-specific prefix.
     #[inline(always)]
-    pub(crate) fn headers_for_http3(&self, include_global_headers: bool) -> &[(String, String)] {
+    pub(crate) fn headers_for_http3(
+        &self,
+        include_global_headers: bool,
+    ) -> &[(http::HeaderName, http::HeaderValue)] {
         let end = if include_global_headers {
-            self.headers.len()
+            self.h3_headers.len()
         } else {
-            self.route_header_count
+            self.h3_route_header_count
         };
-        &self.headers[..end]
+        &self.h3_headers[..end]
     }
 
     #[inline(always)]
@@ -174,14 +213,12 @@ mod tests {
         };
         let mut cached = CachedResponse::from_response(&response);
 
-        let mut headers_with_global = cached.headers.as_ref().clone();
-        headers_with_global.push(("x-global".to_owned(), "global-value".to_owned()));
-        cached.headers = Arc::new(headers_with_global);
+        cached.append_global_headers(&[("x-global".to_owned(), "global-value".to_owned())]);
 
         assert_eq!(cached.headers_for_http3(false).len(), 1);
-        assert_eq!(cached.headers_for_http3(false)[0].0, "x-route");
+        assert_eq!(cached.headers_for_http3(false)[0].0.as_str(), "x-route");
         assert_eq!(cached.headers_for_http3(true).len(), 2);
-        assert_eq!(cached.headers_for_http3(true)[1].0, "x-global");
+        assert_eq!(cached.headers_for_http3(true)[1].0.as_str(), "x-global");
     }
 }
 
@@ -225,9 +262,7 @@ impl ConstRouter {
         for (method, fast_table) in &self.fast_routes {
             let mut map = fast_table.write();
             for cached in map.values_mut() {
-                let mut combined = cached.headers.as_ref().clone();
-                combined.extend(extra_headers.iter().cloned());
-                cached.headers = Arc::new(combined);
+                cached.append_global_headers(&extra_headers);
             }
 
             if let Some(route_table) = self.routes.get(method) {

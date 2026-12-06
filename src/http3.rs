@@ -1392,22 +1392,14 @@ async fn send_cached_response(
         Ok(status) if (200..=599).contains(&status.as_u16()) => status,
         _ => http::StatusCode::INTERNAL_SERVER_ERROR,
     };
-    let mut builder = http::Response::builder().status(status);
+    let mut wire_response = http::Response::builder().status(status).body(())?;
     for (name, value) in cached.headers_for_http3(include_global_headers) {
-        if matches!(
-            name.as_str(),
-            "connection" | "keep-alive" | "proxy-connection" | "transfer-encoding" | "upgrade"
-        ) {
-            continue;
-        }
-        if http::header::HeaderName::from_bytes(name.as_bytes()).is_ok()
-            && http::header::HeaderValue::from_str(value).is_ok()
-        {
-            builder = builder.header(name.as_str(), value.as_str());
-        }
+        wire_response
+            .headers_mut()
+            .append(name.clone(), value.clone());
     }
 
-    stream.send_response(builder.body(())?).await?;
+    stream.send_response(wire_response).await?;
     if !response_body_forbidden(status.as_u16(), head_request) && !cached.body.is_empty() {
         stream.send_data(cached.body.clone()).await?;
     }
