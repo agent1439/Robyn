@@ -2,7 +2,7 @@
 
 import os
 
-from robyn import Robyn, StreamingResponse
+from robyn import Robyn, StreamingResponse, WebTransportSession
 
 app = Robyn(__file__)
 
@@ -32,6 +32,18 @@ def multipart_route(request):
         "username": request.form_data.get("username"),
         "file": upload.decode("utf-8") if upload is not None else None,
     }
+
+
+@app.web_transport("/transport")
+async def webtransport_route(webtransport: WebTransportSession):
+    """Echo one WebTransport bidirectional stream and one QUIC datagram."""
+    stream = await webtransport.accept_bi()
+    message = await stream.read()
+    await stream.write(message.upper())
+    await stream.finish()
+
+    datagram = await webtransport.recv_datagram()
+    await webtransport.send_datagram(b"echo:" + datagram)
 
 
 @app.get("/stream")

@@ -76,15 +76,22 @@ def _make_certificate(certfile: Path, keyfile: Path) -> None:
 def _make_http3_protocol():
     from aioquic.asyncio.protocol import QuicConnectionProtocol
     from aioquic.h3.connection import H3Connection
-    from aioquic.h3.events import DataReceived, HeadersReceived
+    from aioquic.h3.events import (
+        DatagramReceived,
+        DataReceived,
+        HeadersReceived,
+        WebTransportStreamDataReceived,
+    )
 
     class Http3TestProtocol(QuicConnectionProtocol):
         """One response queue per HTTP/3 request stream."""
 
         def __init__(self, *args, **kwargs):
             super().__init__(*args, **kwargs)
-            self.http = H3Connection(self._quic)
+            self.http = H3Connection(self._quic, enable_webtransport=True)
             self.responses = {}
+            self.webtransport_streams = {}
+            self.webtransport_datagrams = {}
 
         def quic_event_received(self, event):
             for http_event in self.http.handle_event(event):
@@ -95,6 +102,84 @@ def _make_http3_protocol():
                 queue = self.responses.get(event.stream_id)
                 if queue is not None:
                     queue.put_nowait(event)
+            elif isinstance(event, WebTransportStreamDataReceived):
+                queue = self.webtransport_streams.get(event.session_id)
+                if queue is not None:
+                    queue.put_nowait(event)
+            elif isinstance(event, DatagramReceived):
+                queue = self.webtransport_datagrams.get(event.stream_id)
+                if queue is not None:
+                    queue.put_nowait(event)
+
+        async def open_webtransport(self, port: int, path: str) -> int:
+            session_id = self._quic.get_next_available_stream_id()
+            queue = asyncio.Queue()
+            self.responses[session_id] = queue
+            self.http.send_headers(
+                stream_id=session_id,
+                headers=[
+                    (b":method", b"CONNECT"),
+                    (b":protocol", b"webtransport"),
+                    (b":scheme", b"https"),
+                    (b":authority", f"localhost:{port}".encode()),
+                    (b":path", path.encode()),
+                ],
+                end_stream=False,
+            )
+            self.transmit()
+
+            status = None
+            try:
+                while status is None:
+                    event = await asyncio.wait_for(queue.get(), timeout=10)
+                    if isinstance(event, HeadersReceived):
+                        for name, value in event.headers:
+                            if name == b":status":
+                                status = int(value)
+                if status != 200:
+                    raise AssertionError(f"WebTransport CONNECT returned HTTP {status}")
+            finally:
+                self.responses.pop(session_id, None)
+
+            self.webtransport_streams[session_id] = asyncio.Queue()
+            self.webtransport_datagrams[session_id] = asyncio.Queue()
+            return session_id
+
+        async def exercise_webtransport(self, port: int, path: str):
+            session_id = await self.open_webtransport(port, path)
+
+            # Open a client-initiated bidirectional WebTransport stream and
+            # verify the Python handler can read, write and finish it.
+            stream_id = self.http.create_webtransport_stream(session_id)
+            self._quic.send_stream_data(
+                stream_id, b"hello over webtransport", end_stream=True
+            )
+            self.transmit()
+
+            stream_queue = self.webtransport_streams[session_id]
+            stream_data = bytearray()
+            while True:
+                event = await asyncio.wait_for(stream_queue.get(), timeout=10)
+                if isinstance(event, WebTransportStreamDataReceived):
+                    stream_data.extend(event.data)
+                    if event.stream_ended:
+                        break
+            if bytes(stream_data) != b"HELLO OVER WEBTRANSPORT":
+                raise AssertionError(
+                    f"unexpected WebTransport stream response: {bytes(stream_data)!r}"
+                )
+
+            # The session-scoped datagram is unreliable at the QUIC layer.
+            self.http.send_datagram(session_id, b"ping")
+            self.transmit()
+            datagram = await asyncio.wait_for(
+                self.webtransport_datagrams[session_id].get(), timeout=10
+            )
+            if not isinstance(datagram, DatagramReceived) or datagram.data != b"echo:ping":
+                raise AssertionError(f"unexpected WebTransport datagram response: {datagram!r}")
+
+            self.webtransport_streams.pop(session_id, None)
+            self.webtransport_datagrams.pop(session_id, None)
 
         async def request(
             self,
@@ -159,6 +244,7 @@ async def _exercise_http3(port: int):
 
     async def exercise_connection():
         configuration = QuicConfiguration(is_client=True, alpn_protocols=H3_ALPN)
+        configuration.max_datagram_frame_size = 65536
         configuration.verify_mode = ssl.CERT_NONE
 
         async with connect(
@@ -195,6 +281,7 @@ async def _exercise_http3(port: int):
                     content_type=b"multipart/form-data; boundary=RobynBoundary",
                 ),
                 client.request(port, "/stream"),
+                client.exercise_webtransport(port, "/transport"),
             )
 
     # Two independent QUIC connections exercise the worker distribution as
@@ -224,6 +311,7 @@ async def _exercise_http3(port: int):
         }
         assert stream_status == 200
         assert stream_body == b"robyn-http3-stream"
+        assert responses[5] is None
 
 
 def test_native_http3_handles_multiplexed_requests_and_streaming():
