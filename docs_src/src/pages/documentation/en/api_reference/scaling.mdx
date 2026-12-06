@@ -545,7 +545,8 @@ Use environment variables for supported runtime settings such as the bind host a
     ```bash
     export ROBYN_HOST=0.0.0.0
     export ROBYN_PORT=8080
-    export ROBYN_LOG_LEVEL=INFO
+    export ROBYN_CLIENT_TIMEOUT=30
+    export ROBYN_KEEP_ALIVE_TIMEOUT=20
 
     export DATABASE_URL=postgresql://user:pass@localhost/db
     export REDIS_URL=redis://localhost:6379/0
