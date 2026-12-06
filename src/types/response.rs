@@ -401,7 +401,6 @@ impl PyResponse {
         Ok(())
     }
 
-    #[setter]
     pub fn set_file_path(&mut self, py: Python, file_path: &str) -> PyResult<()> {
         self.response_type = "static_file".to_string();
         self.file_path = Some(file_path.to_string());
