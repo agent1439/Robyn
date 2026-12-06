@@ -14,7 +14,7 @@ pub fn execute_ws_function(
 ) {
     if function.is_async {
         let fut = match Python::attach(|py| {
-            let handler = function.handler.bind(py).downcast()?;
+            let handler = function.handler.bind(py).cast()?;
             let result = handler.call1((ws.clone(),))?;
             pyo3_async_runtimes::into_future_with_locals(task_locals, result)
         }) {
@@ -48,7 +48,7 @@ pub fn execute_ws_function(
         ctx.spawn(f);
     } else {
         Python::attach(|py| {
-            let handler = match function.handler.bind(py).downcast() {
+            let handler = match function.handler.bind(py).cast() {
                 Ok(h) => h,
                 Err(e) => {
                     log::error!("Failed to get sync WebSocket handler: {}", e);

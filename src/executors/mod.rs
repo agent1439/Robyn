@@ -90,7 +90,7 @@ fn extract_response_type_fast(output: &Bound<'_, PyAny>) -> PyResult<ResponseTyp
     //    `downcast_exact` (not `downcast`) so that user `Response` subclasses
     //    with overridden properties fall through to the getattr-based slow
     //    path below, preserving their custom read semantics.
-    if let Ok(py_resp) = output.downcast_exact::<PyResponse>() {
+    if let Ok(py_resp) = output.cast_exact::<PyResponse>() {
         let borrowed = py_resp.borrow();
         let description =
             crate::types::get_description_from_pyobject(borrowed.description.bind(py))?;
@@ -110,7 +110,7 @@ fn extract_response_type_fast(output: &Bound<'_, PyAny>) -> PyResult<ResponseTyp
     //    Uses subclass-aware `downcast` to match the Python router's
     //    `isinstance(res, (dict, list, ...))` check; the JSON encoder serializes
     //    dict/list subclasses as their base type by default.
-    if output.downcast::<PyDict>().is_ok() || output.downcast::<PyList>().is_ok() {
+    if output.cast::<PyDict>().is_ok() || output.cast::<PyList>().is_ok() {
         let dumps = json_dumps(py)?;
         let encoded = dumps.call1((output,))?;
         let bytes = encoded.extract::<String>()?.into_bytes();
@@ -122,14 +122,14 @@ fn extract_response_type_fast(output: &Bound<'_, PyAny>) -> PyResult<ResponseTyp
 
     // 3. Bare str/bytes — `downcast` (subclass-aware) to match the Python
     //    router's `isinstance` gate.
-    if let Ok(s) = output.downcast::<PyString>() {
+    if let Ok(s) = output.cast::<PyString>() {
         let bytes = s.to_string().into_bytes();
         return Ok(ResponseType::Standard(response_from_bytes(
             bytes,
             text_plain_headers(),
         )));
     }
-    if let Ok(b) = output.downcast::<PyBytes>() {
+    if let Ok(b) = output.cast::<PyBytes>() {
         let bytes = b.as_bytes().to_vec();
         return Ok(ResponseType::Standard(response_from_bytes(
             bytes,
@@ -162,7 +162,7 @@ where
     T: Clone + for<'py> IntoPyObject<'py>,
     for<'py> <T as IntoPyObject<'py>>::Error: std::fmt::Debug,
 {
-    let handler = function.handler.bind(py).downcast()?;
+    let handler = function.handler.bind(py).cast()?;
 
     // 0-param handlers: skip Request→Python conversion entirely
     if function.number_of_params == 0 {
@@ -276,7 +276,7 @@ pub async fn execute_middleware_function<T>(
     offload_sync: bool,
 ) -> Result<MiddlewareReturn>
 where
-    T: Clone + for<'a, 'py> FromPyObject<'a, 'py> + for<'py> IntoPyObject<'py>,
+    T: Clone + Send + 'static + for<'a, 'py> FromPyObject<'a, 'py> + for<'py> IntoPyObject<'py>,
     for<'py> <T as IntoPyObject<'py>>::Error: std::fmt::Debug,
 {
     if function.is_async {
@@ -356,7 +356,7 @@ where
     for<'py> <T as IntoPyObject<'py>>::Error: std::fmt::Debug,
     for<'py> <U as IntoPyObject<'py>>::Error: std::fmt::Debug,
 {
-    let handler = function.handler.bind(py).downcast()?;
+    let handler = function.handler.bind(py).cast()?;
 
     if function.number_of_params == 0 {
         return handler.call0();
