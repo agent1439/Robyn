@@ -1106,7 +1106,7 @@ fn next_python_chunk(generator: Py<PyAny>) -> Option<(Vec<u8>, Py<PyAny>)> {
             }
         };
 
-        if let Ok(bytes) = output.downcast::<PyBytes>() {
+        if let Ok(bytes) = output.cast::<PyBytes>() {
             Some((bytes.as_bytes().to_vec(), generator))
         } else if let Ok(text) = output.extract::<String>() {
             Some((text.into_bytes(), generator))
