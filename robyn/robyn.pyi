@@ -456,6 +456,8 @@ class Request:
         identity (Identity | None): The identity of the client
         session (Any | None): The session for the request (a robyn.session.Session),
             populated when app.configure_sessions(...) is enabled.
+        webtransport (WebTransportSession | None): The HTTP/3 WebTransport session
+            for a request handled by an @app.web_transport route.
     """
 
     query_params: QueryParams
@@ -469,6 +471,7 @@ class Request:
     ip_addr: str | None
     identity: Identity | None
     session: Any | None
+    webtransport: WebTransportSession | None
 
     def json(self) -> dict | list:
         """
@@ -488,6 +491,54 @@ class Request:
             ValueError: If the body is not valid JSON.
         """
         pass
+
+class WebTransportSession:
+    """A native HTTP/3 WebTransport session."""
+
+    async def accept_bi(self) -> WebTransportStream:
+        """Wait for a client-initiated bidirectional stream."""
+        pass
+
+    async def accept_uni(self) -> WebTransportStream:
+        """Wait for a client-initiated unidirectional receive stream."""
+        pass
+
+    async def recv_datagram(self) -> bytes:
+        """Wait for the next unreliable QUIC datagram."""
+        pass
+
+    async def send_datagram(self, payload: bytes) -> None:
+        """Send an unreliable QUIC datagram."""
+        pass
+
+    async def open_bi(self) -> WebTransportStream:
+        """Open a server-initiated bidirectional stream."""
+        pass
+
+    async def open_uni(self) -> WebTransportStream:
+        """Open a server-initiated unidirectional send stream."""
+        pass
+
+    def close(self) -> None:
+        """Close the WebTransport session."""
+        pass
+
+
+class WebTransportStream:
+    """A bidirectional or unidirectional WebTransport stream."""
+
+    async def read(self, max_bytes: int = 65536) -> bytes:
+        """Read up to max_bytes. Returns b'' when the receive side reaches EOF."""
+        pass
+
+    async def write(self, payload: bytes) -> None:
+        """Write bytes to the send side."""
+        pass
+
+    async def finish(self) -> None:
+        """Finish the send side of the stream."""
+        pass
+
 
 @dataclass
 class Response:
