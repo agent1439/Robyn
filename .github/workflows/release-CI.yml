@@ -226,12 +226,29 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+      - name: Set up free-threaded CPython
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.15.2t"
       - name: Build free-threaded wheel
         uses: PyO3/maturin-action@v1
         with:
           target: x86_64
           manylinux: manylinux_2_28
           args: --zig -i python3.15t --release --out dist
+      - name: Install and verify free-threaded wheel
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install --force-reinstall dist/robyn*.whl
+          python - <<'PY'
+          import sys
+          import sysconfig
+          import robyn
+
+          assert sysconfig.get_config_var("Py_GIL_DISABLED") == 1
+          assert not sys._is_gil_enabled()
+          print("Free-threaded Robyn wheel imported:", robyn.__version__)
+          PY
       - name: Upload free-threaded wheel
         uses: actions/upload-artifact@v4
         with:
