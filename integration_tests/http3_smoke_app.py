@@ -8,7 +8,10 @@ import threading
 from robyn import Robyn, StreamingResponse, WebTransportSession
 
 app = Robyn(__file__)
-parallel_handler_barrier = threading.Barrier(2, timeout=10)
+parallel_handler_barriers = {
+    "connection-a": threading.Barrier(2, timeout=10),
+    "connection-b": threading.Barrier(2, timeout=10),
+}
 
 
 @app.get("/sync")
