@@ -295,7 +295,6 @@ async fn serve(
     )
     .with_context(|| format!("failed to bind HTTP/3 UDP socket to {address}"))?;
 
-    log::info!("HTTP/3 listening on https://{address} (UDP)");
     let connection_slots = Arc::new(Semaphore::new(max_quic_connections));
     let request_slots = Arc::new(Semaphore::new(max_in_flight_requests.max(1)));
     // Pending request-header resolvers are shared across all QUIC connections.
@@ -331,6 +330,7 @@ async fn serve(
     }
 
     let _ = ready_tx.send(Ok(()));
+    log::info!("HTTP/3 listening on https://{address} (UDP)");
     let mut next_worker = 0usize;
 
     loop {
