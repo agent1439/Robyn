@@ -345,7 +345,6 @@ async def _exercise_http3(port: int):
         assert len({info["thread_id"] for info in parallel_infos}) == 2
     assert first[7] is None
     assert second[7] is None
-        assert responses[7] is None
 
 
 def test_native_http3_handles_multiplexed_requests_and_streaming():
