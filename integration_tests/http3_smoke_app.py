@@ -37,4 +37,3 @@ if __name__ == "__main__":
         certfile=os.environ["ROBYN_HTTP3_TEST_CERT"],
         keyfile=os.environ["ROBYN_HTTP3_TEST_KEY"],
     )
-}
