@@ -855,6 +855,12 @@ async fn handle_request(
     send_response(stream, response, http_method == HttpMethod::HEAD).await
 }
 
+fn response_body_forbidden(status: u16, head_request: bool) -> bool {
+    head_request
+        || (100..200).contains(&status)
+        || matches!(status, 204 | 205 | 304)
+}
+
 async fn send_response(
     stream: &mut H3RequestStream,
     response: ResponseType,
@@ -868,9 +874,7 @@ async fn send_response(
                 &response.cookies,
             );
             stream.send_response(wire_response).await?;
-            let body_forbidden = head_request
-                || (100..200).contains(&response.status_code)
-                || matches!(response.status_code, 204 | 304);
+            let body_forbidden = response_body_forbidden(response.status_code, head_request);
             if !body_forbidden && !response.description.is_empty() {
                 stream.send_data(Bytes::from(response.description)).await?;
             }
@@ -881,9 +885,7 @@ async fn send_response(
                 response_to_http3(response.status_code, &response.headers, &Cookies::new());
             stream.send_response(wire_response).await?;
 
-            let body_forbidden = head_request
-                || (100..200).contains(&response.status_code)
-                || matches!(response.status_code, 204 | 304);
+            let body_forbidden = response_body_forbidden(response.status_code, head_request);
             if body_forbidden {
                 stream.finish().await?;
                 return Ok(());
@@ -1024,5 +1026,18 @@ mod tests {
         let headers = Headers::new(None);
         let response = response_to_http3(204, &headers, &Cookies::new());
         assert_eq!(response.status(), http::StatusCode::NO_CONTENT);
+    }
+
+    #[test]
+    fn body_forbidden_statuses_match_http_semantics() {
+        assert!(response_body_forbidden(200, true));
+        for status in 100..200 {
+            assert!(response_body_forbidden(status, false));
+        }
+        for status in [204, 205, 304] {
+            assert!(response_body_forbidden(status, false));
+        }
+        assert!(!response_body_forbidden(200, false));
+        assert!(!response_body_forbidden(206, false));
     }
 }
