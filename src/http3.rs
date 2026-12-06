@@ -41,6 +41,7 @@ use crate::{
 
 const ALPN_H3: &[u8] = b"h3";
 const MAX_HTTP3_HEADER_LIST_SIZE: u64 = 64 * 1024;
+const MAX_PENDING_HTTP3_REQUEST_HEADERS: usize = 128;
 
 /// Start the HTTP/3 listener in this process without blocking the Python event loop.
 #[allow(clippy::too_many_arguments)]
@@ -187,7 +188,7 @@ async fn serve(
         .next()
         .ok_or_else(|| anyhow!("HTTP/3 bind address {host}:{port} resolved to no addresses"))?;
 
-    let max_quic_connections = max_in_flight_requests.saturating_mul(2).max(64);
+    let max_quic_connections = max_in_flight_requests.saturating_mul(2).clamp(64, 4096);
     let endpoint = Endpoint::server(
         make_server_config(&certfile, &keyfile, max_quic_connections)?,
         address,
@@ -299,13 +300,28 @@ async fn serve_connection(
     // request stream must not block accepting later streams or processing
     // connection control traffic (including QUIC/HTTP3 flow-control updates).
     let mut pending_requests = tokio::task::JoinSet::new();
+    let pending_request_slots =
+        Arc::new(Semaphore::new(MAX_PENDING_HTTP3_REQUEST_HEADERS));
 
     loop {
         tokio::select! {
             accepted = connection.accept() => {
                 match accepted.context("HTTP/3 request accept failed")? {
                     Some(resolver) => {
-                        pending_requests.spawn(async move { resolver.resolve_request().await });
+                        let permit = match Arc::clone(&pending_request_slots).try_acquire_owned() {
+                            Ok(permit) => permit,
+                            Err(_) => {
+                                // Abandon an unclaimed stream rather than
+                                // growing the request-resolver task set.
+                                warn!("Refusing HTTP/3 request stream: pending header capacity exhausted");
+                                drop(resolver);
+                                continue;
+                            }
+                        };
+                        pending_requests.spawn(async move {
+                            let _permit = permit;
+                            resolver.resolve_request().await
+                        });
                     }
                     None => break,
                 }
