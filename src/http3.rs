@@ -53,6 +53,11 @@ pub(crate) fn start(
     excluded_response_headers_paths: Option<Vec<String>>,
     task_locals: Arc<TaskLocals>,
 ) -> Result<()> {
+    // Report listener setup synchronously to Python. The QUIC runtime remains
+    // on its own native thread, but app.start() only succeeds once TLS is
+    // configured and the UDP socket has been bound successfully.
+    let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
+
     thread::Builder::new()
         .name("robyn-http3".to_owned())
         .spawn(move || {
@@ -63,12 +68,15 @@ pub(crate) fn start(
             {
                 Ok(runtime) => runtime,
                 Err(error) => {
-                    error!("Failed to create HTTP/3 runtime: {error}");
+                    let message = format!("failed to create HTTP/3 Tokio runtime: {error}");
+                    let _ = ready_tx.send(Err(message.clone()));
+                    error!("{message}");
                     return;
                 }
             };
 
-            if let Err(error) = runtime.block_on(serve(
+            let setup_tx = ready_tx.clone();
+            let result = runtime.block_on(serve(
                 host,
                 port,
                 certfile,
@@ -81,13 +89,27 @@ pub(crate) fn start(
                 global_response_headers,
                 excluded_response_headers_paths,
                 task_locals,
-            )) {
-                error!("HTTP/3 server stopped: {error:#}");
+                setup_tx,
+            ));
+
+            if let Err(error) = result {
+                let message = format!("HTTP/3 server stopped: {error:#}");
+                let _ = ready_tx.send(Err(message.clone()));
+                error!("{message}");
             }
         })
         .context("failed to start HTTP/3 runtime thread")?;
 
-    Ok(())
+    match ready_rx.recv_timeout(std::time::Duration::from_secs(10)) {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(message)) => Err(anyhow!(message)),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            Err(anyhow!("HTTP/3 runtime exited before binding its UDP listener"))
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            Err(anyhow!("timed out waiting for HTTP/3 UDP listener startup"))
+        }
+    }
 }
 
 fn make_server_config(certfile: &str, keyfile: &str) -> Result<QuinnServerConfig> {
@@ -135,6 +157,7 @@ async fn serve(
     global_response_headers: Arc<Headers>,
     excluded_response_headers_paths: Option<Vec<String>>,
     task_locals: Arc<TaskLocals>,
+    ready_tx: std::sync::mpsc::SyncSender<Result<(), String>>,
 ) -> Result<()> {
     let address = format!("{host}:{port}")
         .to_socket_addrs()
@@ -146,6 +169,7 @@ async fn serve(
         .with_context(|| format!("failed to bind HTTP/3 UDP socket to {address}"))?;
 
     log::info!("HTTP/3 listening on https://{address} (UDP)");
+    let _ = ready_tx.send(Ok(()));
 
     while let Some(incoming) = endpoint.accept().await {
         let router = Arc::clone(&router);
