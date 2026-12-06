@@ -377,11 +377,96 @@ async fn serve_connection(
                         continue;
                     }
 
-                    // A WebTransport session takes ownership of the HTTP/3
-                    // connection driver. Cancel and drain request resolvers
-                    // that were accepted concurrently before transferring it.
-                    pending_requests.abort_all();
-                    while pending_requests.join_next().await.is_some() {}
+                    // The WebTransport session takes ownership of the
+                    // HTTP/3 connection driver, but request resolvers already
+                    // accepted on this connection still own independent
+                    // streams. Keep those requests alive under a small
+                    // supervisor instead of cancelling multiplexed requests.
+                    let pending_router = Arc::clone(&router);
+                    let pending_const_router = Arc::clone(&const_router);
+                    let pending_middleware_router = Arc::clone(&middleware_router);
+                    let pending_request_headers = Arc::clone(&global_request_headers);
+                    let pending_response_headers = Arc::clone(&global_response_headers);
+                    let pending_excluded_headers = excluded_response_headers_paths.clone();
+                    let pending_task_locals = Arc::clone(&task_locals);
+                    let pending_slots = Arc::clone(&request_slots);
+                    let mut accepted_requests = pending_requests;
+                    tokio::spawn(async move {
+                        while let Some(completed) = accepted_requests.join_next().await {
+                            let (request, mut stream) = match completed {
+                                Ok(Ok(request)) => request,
+                                Ok(Err(error)) => {
+                                    warn!("Failed to resolve a concurrent HTTP/3 request: {error}");
+                                    continue;
+                                }
+                                Err(error) => {
+                                    if !error.is_cancelled() {
+                                        warn!("Concurrent HTTP/3 resolver task failed: {error}");
+                                    }
+                                    continue;
+                                }
+                            };
+
+                            // Only one WebTransport session is supported per
+                            // QUIC connection. A second CONNECT is not an
+                            // ordinary application route.
+                            if h3_webtransport::server::is_webtransport_request(&request) {
+                                if let Err(error) = send_empty_http3_response(
+                                    &mut stream,
+                                    http::StatusCode::BAD_REQUEST,
+                                )
+                                .await
+                                {
+                                    warn!("Failed to reject a second WebTransport session: {error}");
+                                }
+                                continue;
+                            }
+
+                            let permit = match Arc::clone(&pending_slots).try_acquire_owned() {
+                                Ok(permit) => permit,
+                                Err(_) => {
+                                    if let Err(error) = send_empty_http3_response(
+                                        &mut stream,
+                                        http::StatusCode::SERVICE_UNAVAILABLE,
+                                    )
+                                    .await
+                                    {
+                                        warn!("Failed to reject overloaded HTTP/3 request: {error}");
+                                    }
+                                    continue;
+                                }
+                            };
+
+                            let router = Arc::clone(&pending_router);
+                            let const_router = Arc::clone(&pending_const_router);
+                            let middleware_router = Arc::clone(&pending_middleware_router);
+                            let global_request_headers = Arc::clone(&pending_request_headers);
+                            let global_response_headers = Arc::clone(&pending_response_headers);
+                            let excluded = pending_excluded_headers.clone();
+                            let task_locals = Arc::clone(&pending_task_locals);
+
+                            tokio::spawn(async move {
+                                let _permit = permit;
+                                if let Err(error) = handle_request(
+                                    request,
+                                    &mut stream,
+                                    remote_address,
+                                    max_payload_size,
+                                    router,
+                                    const_router,
+                                    middleware_router,
+                                    global_request_headers,
+                                    global_response_headers,
+                                    excluded,
+                                    task_locals,
+                                )
+                                .await
+                                {
+                                    warn!("Concurrent HTTP/3 request failed: {error:#}");
+                                }
+                            });
+                        }
+                    });
 
                     let (session_handle, channels) = PyWebTransportSession::new();
                     let py_session: Py<PyAny> = Python::attach(|py| {
@@ -634,6 +719,17 @@ async fn serve_webtransport_session(
                                     warn!("Ignoring WebTransport stream for an unregistered session id");
                                 }
                                 Ok(AcceptedBi::Request(request, mut stream)) => {
+                                    if h3_webtransport::server::is_webtransport_request(&request) {
+                                        if let Err(error) = send_empty_http3_response(
+                                            &mut stream,
+                                            http::StatusCode::BAD_REQUEST,
+                                        )
+                                        .await
+                                        {
+                                            warn!("Failed to reject a second WebTransport session: {error}");
+                                        }
+                                        return;
+                                    }
                                     let permit = match Arc::clone(&request_slots).try_acquire_owned() {
                                         Ok(permit) => permit,
                                         Err(_) => {
