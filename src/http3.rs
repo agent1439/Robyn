@@ -228,7 +228,7 @@ async fn serve_connection(
 ) -> Result<()> {
     let remote_address = quic_connection.remote_address();
     let transport = H3QuinnConnection::new(quic_connection);
-    let mut builder = h3::server::builder();
+    let builder = h3::server::builder();
     // Extended CONNECT and WebTransport are not advertised until sessions are implemented.
     let mut connection = builder.build(transport).await.context("failed to initialize HTTP/3 connection")?;
 
@@ -287,6 +287,20 @@ async fn handle_request(
     excluded_response_headers_paths: Option<Vec<String>>,
     task_locals: Arc<TaskLocals>,
 ) -> Result<()> {
+    // WebTransport CONNECT requests require a session driver and must not be
+    // dispatched as ordinary HTTP routes.
+    if request.method() == http::Method::CONNECT
+        && request.extensions().get::<h3::ext::Protocol>() == Some(&h3::ext::Protocol::WEB_TRANSPORT)
+    {
+        let response = http::Response::builder()
+            .status(http::StatusCode::NOT_IMPLEMENTED)
+            .body(())
+            .unwrap();
+        stream.send_response(response).await?;
+        stream.finish().await?;
+        return Ok(());
+    }
+
     let mut body = Vec::new();
     while let Some(mut chunk) = stream.recv_data().await.context("failed to read HTTP/3 request body")? {
         let bytes = chunk.copy_to_bytes(chunk.remaining());
@@ -307,20 +321,6 @@ async fn handle_request(
         if let Ok(value) = value.to_str() {
             headers.append(name.as_str().to_owned(), value.to_owned());
         }
-    }
-
-    // WebTransport CONNECT requests require a session driver and must not be
-    // dispatched as ordinary HTTP routes.
-    if request.method() == http::Method::CONNECT
-        && request.extensions().get::<h3::ext::Protocol>() == Some(&h3::ext::Protocol::WEB_TRANSPORT)
-    {
-        let response = http::Response::builder()
-            .status(http::StatusCode::NOT_IMPLEMENTED)
-            .body(())
-            .unwrap();
-        stream.send_response(response).await?;
-        stream.finish().await?;
-        return Ok(());
     }
 
     let method = request.method().as_str().to_owned();
@@ -443,8 +443,11 @@ async fn send_response(
 }
 
 fn response_to_http3(status: u16, headers: &Headers, cookies: &Cookies) -> http::Response<()> {
+    // A final HTTP/3 response cannot be a 1xx informational response. Robyn's
+    // response API exposes a single final response, so map such statuses to a
+    // server error rather than emitting an incomplete exchange.
     let status = match http::StatusCode::from_u16(status) {
-        Ok(status) if status != http::StatusCode::SWITCHING_PROTOCOLS => status,
+        Ok(status) if !(100..200).contains(&status.as_u16()) => status,
         _ => http::StatusCode::INTERNAL_SERVER_ERROR,
     };
     let mut builder = http::Response::builder().status(status);
