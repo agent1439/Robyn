@@ -15,7 +15,7 @@ use std::{
 use anyhow::{anyhow, Context, Result};
 use bytes::{Buf, Bytes};
 use h3_quinn::{BidiStream as H3BidiStream, Connection as H3QuinnConnection};
-use h3_webtransport::server::{AcceptedBi, WebTransportSession as H3WebTransportSession};
+use h3_webtransport::server::{Accepted as H3WebTransportAccepted, AcceptedBi, WebTransportSession as H3WebTransportSession};
 use log::{error, warn};
 use pyo3::{prelude::*, types::PyBytes};
 use quinn::{crypto::rustls::QuicServerConfig, Endpoint, ServerConfig as QuinnServerConfig};
@@ -252,8 +252,16 @@ async fn serve_connection(
         .enable_webtransport(true)
         .enable_extended_connect(true)
         .enable_datagram(true)
-        .max_webtransport_sessions(1)
-        .max_buffered_extension_streams(64);
+        // Drafts 02-06 are used by Chrome and Firefox. Drafts 07-11 and
+        // 13-14 are used by Safari 26. The fork negotiates the latest common
+        // draft with each client and enforces the one-session-per-connection
+        // limit required without WebTransport flow control.
+        .webtransport_drafts([
+            h3::ext::WebTransportDraft::Draft02,
+            h3::ext::WebTransportDraft::Draft07,
+            h3::ext::WebTransportDraft::Draft13,
+        ])
+        .max_field_section_size(MAX_HTTP3_HEADER_LIST_SIZE);
     let mut connection = builder.build(transport).await.context("failed to initialize HTTP/3 connection")?;
 
     // Resolve multiple request headers concurrently. A slow/incomplete
@@ -289,9 +297,7 @@ async fn serve_connection(
                     }
                 };
 
-                let is_webtransport = request.method() == http::Method::CONNECT
-                    && request.extensions().get::<h3::ext::Protocol>()
-                        == Some(&h3::ext::Protocol::WEB_TRANSPORT);
+                let is_webtransport = h3_webtransport::server::is_webtransport_request(&request);
 
                 let permit = match Arc::clone(&request_slots).try_acquire_owned() {
                     Ok(permit) => permit,
@@ -330,8 +336,27 @@ async fn serve_connection(
                         py_session,
                     );
 
-                    let session = match H3WebTransportSession::accept(request, stream, connection).await {
-                        Ok(session) => session,
+                    let session = match H3WebTransportSession::accept(
+                        request,
+                        stream,
+                        connection,
+                        http::HeaderMap::new(),
+                    )
+                    .await
+                    {
+                        Ok(H3WebTransportAccepted::Session(session)) => session,
+                        Ok(H3WebTransportAccepted::NotWebTransport {
+                            mut stream,
+                            conn: _,
+                            ..
+                        }) => {
+                            send_empty_http3_response(
+                                &mut stream,
+                                http::StatusCode::BAD_REQUEST,
+                            )
+                            .await?;
+                            return Ok(());
+                        }
                         Err(error) => {
                             warn!("WebTransport session negotiation failed: {error}");
                             return Ok(());
@@ -463,6 +488,8 @@ async fn serve_webtransport_session(
     let session_id = session.session_id();
     let mut datagram_reader = session.datagram_reader();
     let mut datagram_sender = session.datagram_sender();
+    let closed = session.closed();
+    tokio::pin!(closed);
     let task_locals_for_request = Python::attach(|py| task_locals.clone_ref(py));
 
     let handler_future = pyo3_async_runtimes::tokio::scope_local(
@@ -481,14 +508,29 @@ async fn serve_webtransport_session(
 
     loop {
         tokio::select! {
+            outcome = &mut closed => {
+                if let Err(error) = outcome {
+                    warn!("WebTransport session closed with an error: {error}");
+                }
+                break;
+            }
             response = &mut handler_future => {
                 if let ResponseType::Standard(response) = response {
                     if response.status_code >= 400 {
                         warn!("WebTransport route completed with HTTP status {}", response.status_code);
                     }
                 }
-                // The route handler owns the session lifetime. Dropping the
-                // session below closes the QUIC connection after it returns.
+                // Send the close capsule and give the peer a bounded window
+                // to receive it and close its CONNECT stream before dropping
+                // the QUIC connection.
+                if let Err(error) = session.close(0, "WebTransport handler completed").await {
+                    warn!("Failed to close completed WebTransport handler: {error}");
+                }
+                let _ = tokio::time::timeout(
+                    std::time::Duration::from_secs(2),
+                    &mut closed,
+                )
+                .await;
                 break;
             }
             accepted = session.accept_bi() => {
@@ -609,7 +651,23 @@ async fn serve_webtransport_session(
                         let result = datagram_sender.send_datagram(payload).map_err(|error| error.to_string());
                         let _ = response.send(result);
                     }
-                    Some(WebTransportCommand::Close) | None => break,
+                    Some(WebTransportCommand::Drain(response)) => {
+                        let result = session.drain().await.map_err(|error| error.to_string());
+                        let _ = response.send(result);
+                    }
+                    Some(WebTransportCommand::Close { code, reason, response }) => {
+                        let result = session.close(code, &reason).await.map_err(|error| error.to_string());
+                        let _ = response.send(result);
+                        // Poll closed to observe the peer's close capsule or stream FIN.
+                        // Bound the wait so a broken peer cannot hold the connection forever.
+                        let _ = tokio::time::timeout(
+                            std::time::Duration::from_secs(5),
+                            &mut closed,
+                        )
+                        .await;
+                        break;
+                    }
+                    None => break,
                 }
             }
         }
