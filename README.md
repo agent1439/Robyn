@@ -104,9 +104,13 @@ async def transport(session: WebTransportSession):
     # Datagrams are independent of stream ordering and may be dropped.
     datagram = await session.recv_datagram()
     await session.send_datagram(datagram)
+
+    # Graceful shutdown: notify the peer, or close with an app error.
+    # await session.drain()
+    # await session.close(code=0, reason="done")
 ```
 
-A WebTransport handler can also use `request.webtransport`. A session remains alive for the lifetime of its handler; return from the handler closes the session. The current h3-webtransport integration is experimental and accepts one WebTransport session per QUIC connection. Interoperability must be checked with clients compatible with the draft version implemented by the underlying h3-webtransport crate.
+A WebTransport handler can also use `request.webtransport`. A session remains alive for the lifetime of its handler; return from the handler closes the session. The HTTP/3 stack uses the `trev-h3` WebTransport fork to negotiate drafts 02, 07 and 13 (Chrome/Firefox and Safari draft families). The integration is still experimental, accepts one WebTransport session per QUIC connection, and does not implement WebTransport flow control.
 
 ### Single-process and free-threaded execution
 
