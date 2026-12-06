@@ -31,7 +31,12 @@ pub(crate) enum WebTransportCommand {
     OpenBi(oneshot::Sender<Result<(WebTransportSend, WebTransportRecv), String>>),
     OpenUni(oneshot::Sender<Result<WebTransportSend, String>>),
     SendDatagram(Bytes, oneshot::Sender<Result<(), String>>),
-    Close,
+    Drain(oneshot::Sender<Result<(), String>>),
+    Close {
+        code: u32,
+        reason: String,
+        response: oneshot::Sender<Result<(), String>>,
+    },
 }
 
 /// Channels connecting one Python session handle to one native session driver.
@@ -191,11 +196,49 @@ impl PyWebTransportSession {
         })
     }
 
-    /// Close the WebTransport session and its underlying QUIC connection.
-    pub fn close(&self) -> PyResult<()> {
-        self.command_tx
-            .try_send(WebTransportCommand::Close)
-            .map_err(|_| PyRuntimeError::new_err("WebTransport session is already closed"))
+    /// Ask the peer to close the session gracefully while keeping the session usable.
+    pub fn drain<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let command_tx = self.command_tx.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let (response_tx, response_rx) = oneshot::channel();
+            command_tx
+                .send(WebTransportCommand::Drain(response_tx))
+                .await
+                .map_err(|_| PyRuntimeError::new_err("WebTransport session is closed"))?;
+            response_rx
+                .await
+                .map_err(|_| PyRuntimeError::new_err("WebTransport session driver stopped"))?
+                .map_err(PyRuntimeError::new_err)?;
+            Ok(())
+        })
+    }
+
+    /// Close the WebTransport session with an application error code and reason.
+    #[pyo3(signature = (code=0, reason=""))]
+    pub fn close<'py>(
+        &self,
+        py: Python<'py>,
+        code: u32,
+        reason: &str,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let command_tx = self.command_tx.clone();
+        let reason = reason.to_owned();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let (response_tx, response_rx) = oneshot::channel();
+            command_tx
+                .send(WebTransportCommand::Close {
+                    code,
+                    reason,
+                    response: response_tx,
+                })
+                .await
+                .map_err(|_| PyRuntimeError::new_err("WebTransport session is closed"))?;
+            response_rx
+                .await
+                .map_err(|_| PyRuntimeError::new_err("WebTransport session driver stopped"))?
+                .map_err(PyRuntimeError::new_err)?;
+            Ok(())
+        })
     }
 }
 
