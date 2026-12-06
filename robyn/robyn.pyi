@@ -578,6 +578,10 @@ class Response:
     def __init__(self, status_code: int, headers: Headers | dict | None = None, *, body: str | bytes) -> None:
         pass
 
+    def set_file_path(self, file_path: str) -> None:
+        """Read a file into this response body and retain its source path."""
+        pass
+
     def set_cookie(
         self,
         key: str,
