@@ -446,7 +446,9 @@ def test_native_http3_handles_multiplexed_requests_and_streaming():
                     log_file.seek(0)
                     raise AssertionError(f"HTTP/3 test server exited early:\n{log_file.read()}")
                 try:
-                    with urllib.request.urlopen(f"http://127.0.0.1:{port}/sync", timeout=1) as response:
+                    with urllib.request.urlopen(
+                        f"http://127.0.0.1:{port}/sync", timeout=1
+                    ) as response:
                         if response.status == 200:
                             break
                 except Exception as error:
