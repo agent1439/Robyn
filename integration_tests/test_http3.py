@@ -129,6 +129,7 @@ def _make_http3_protocol():
             self.transmit()
 
             status = None
+            negotiated_draft = None
             try:
                 while status is None:
                     event = await asyncio.wait_for(queue.get(), timeout=10)
@@ -136,8 +137,14 @@ def _make_http3_protocol():
                         for name, value in event.headers:
                             if name == b":status":
                                 status = int(value)
+                            elif name == b"sec-webtransport-http3-draft":
+                                negotiated_draft = value
                 if status != 200:
                     raise AssertionError(f"WebTransport CONNECT returned HTTP {status}")
+                if negotiated_draft != b"draft02":
+                    raise AssertionError(
+                        f"WebTransport draft negotiation failed: {negotiated_draft!r}"
+                    )
             finally:
                 self.responses.pop(session_id, None)
 
