@@ -56,6 +56,33 @@ const HTTP3_CONNECTION_QUEUE_CAPACITY: usize = 32;
 
 type Http3ConnectionWork = (quinn::Connection, OwnedSemaphorePermit);
 
+/// Owns the HTTP/3 listener thread. Dropping this handle signals endpoint
+/// shutdown and joins the listener, preventing an orphaned UDP listener when
+/// the Python application stops.
+pub(crate) struct Http3ServerHandle {
+    shutdown_tx: Option<oneshot::Sender<()>>,
+    listener_thread: Option<thread::JoinHandle<()>>,
+}
+
+impl Http3ServerHandle {
+    fn stop(&mut self) {
+        if let Some(shutdown_tx) = self.shutdown_tx.take() {
+            let _ = shutdown_tx.send(());
+        }
+        if let Some(listener_thread) = self.listener_thread.take() {
+            if listener_thread.join().is_err() {
+                error!("HTTP/3 listener thread panicked during shutdown");
+            }
+        }
+    }
+}
+
+impl Drop for Http3ServerHandle {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
 #[derive(Clone)]
 struct Http3ConnectionState {
     max_payload_size: usize,
@@ -87,13 +114,14 @@ pub(crate) fn start(
     global_response_headers: Arc<Headers>,
     excluded_response_headers_paths: Arc<Option<Vec<String>>>,
     task_locals: Arc<TaskLocals>,
-) -> Result<()> {
+) -> Result<Http3ServerHandle> {
     // Report listener setup synchronously to Python. The QUIC runtime remains
     // on its own native thread, but app.start() only succeeds once TLS is
     // configured and the UDP socket has been bound successfully.
     let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
+    let (shutdown_tx, shutdown_rx) = oneshot::channel();
 
-    thread::Builder::new()
+    let listener_thread = thread::Builder::new()
         .name("robyn-http3".to_owned())
         .spawn(move || {
             // HTTP/3 h3 state and Python awaitables run on the dedicated
@@ -141,6 +169,7 @@ pub(crate) fn start(
                 excluded_response_headers_paths,
                 task_locals,
                 setup_tx,
+                shutdown_rx,
             )));
 
             if let Err(error) = result {
@@ -152,12 +181,25 @@ pub(crate) fn start(
         .context("failed to start HTTP/3 runtime thread")?;
 
     match ready_rx.recv_timeout(std::time::Duration::from_secs(10)) {
-        Ok(Ok(())) => Ok(()),
-        Ok(Err(message)) => Err(anyhow!(message)),
-        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(anyhow!(
-            "HTTP/3 runtime exited before binding its UDP listener"
-        )),
+        Ok(Ok(())) => Ok(Http3ServerHandle {
+            shutdown_tx: Some(shutdown_tx),
+            listener_thread: Some(listener_thread),
+        }),
+        Ok(Err(message)) => {
+            let _ = shutdown_tx.send(());
+            let _ = listener_thread.join();
+            Err(anyhow!(message))
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            let _ = shutdown_tx.send(());
+            let _ = listener_thread.join();
+            Err(anyhow!(
+                "HTTP/3 runtime exited before binding its UDP listener"
+            ))
+        }
         Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            let _ = shutdown_tx.send(());
+            let _ = listener_thread.join();
             Err(anyhow!("timed out waiting for HTTP/3 UDP listener startup"))
         }
     }
@@ -237,6 +279,7 @@ async fn serve(
     excluded_response_headers_paths: Arc<Option<Vec<String>>>,
     task_locals: Arc<TaskLocals>,
     ready_tx: std::sync::mpsc::SyncSender<Result<(), String>>,
+    mut shutdown_rx: oneshot::Receiver<()>,
 ) -> Result<()> {
     // Bracket IPv6 literals before appending the port.
     let bind_address = match host.parse::<IpAddr>() {
@@ -294,7 +337,20 @@ async fn serve(
     let _ = ready_tx.send(Ok(()));
     let mut next_worker = 0usize;
 
-    while let Some(incoming) = endpoint.accept().await {
+    loop {
+        let incoming = tokio::select! {
+            _ = &mut shutdown_rx => {
+                // Send QUIC CONNECTION_CLOSE to active peers. Dropping the
+                // worker senders below then allows their LocalSets to exit.
+                endpoint.close(0u32.into(), b"Robyn HTTP/3 server shutdown");
+                break;
+            }
+            incoming = endpoint.accept() => match incoming {
+                Some(incoming) => incoming,
+                None => break,
+            }
+        };
+
         let connection_permit = match Arc::clone(&connection_slots).try_acquire_owned() {
             Ok(permit) => permit,
             Err(_) => {

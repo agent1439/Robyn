@@ -179,8 +179,10 @@ impl Server {
         }
 
         // Bind QUIC only after startup handlers and global header baking finish.
-        if let Some(config) = http3_config {
-            if let Err(error) = crate::http3::start(
+        // Keep the handle alive until Server.start() exits; dropping it shuts
+        // down and joins the HTTP/3 listener thread.
+        let http3_handle = if let Some(config) = http3_config {
+            match crate::http3::start(
                 config.host,
                 config.port,
                 config.certfile,
@@ -195,12 +197,17 @@ impl Server {
                 Arc::clone(&excluded_response_headers_paths),
                 Arc::new(task_locals.clone_ref(_py)),
             ) {
-                STARTED.store(false, Relaxed);
-                return Err(PyRuntimeError::new_err(format!(
-                    "Failed to start HTTP/3: {error:#}"
-                )));
+                Ok(handle) => Some(handle),
+                Err(error) => {
+                    STARTED.store(false, Relaxed);
+                    return Err(PyRuntimeError::new_err(format!(
+                        "Failed to start HTTP/3: {error:#}"
+                    )));
+                }
             }
-        }
+        } else {
+            None
+        };
 
         thread::spawn(move || {
             actix_web::rt::System::new().block_on(async move {
@@ -374,8 +381,13 @@ impl Server {
                 }
             }
 
+            // Explicitly stop QUIC before process exit. std::process::exit
+            // skips Rust destructors, so relying on the handle's Drop here
+            // would leave the listener running until the process terminates.
+            drop(http3_handle);
             exit(0);
         }
+        // On normal event-loop shutdown, http3_handle is dropped on return.
         Ok(())
     }
 
