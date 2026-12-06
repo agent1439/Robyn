@@ -8,8 +8,6 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-import multiprocess as mp  # type: ignore
-
 from robyn import status_codes
 from robyn.argument_parser import Config
 from robyn.authentication import AuthenticationHandler
@@ -20,7 +18,7 @@ from robyn.jsonify import jsonify
 from robyn.logger import Colors, logger
 from robyn.mcp import MCPApp
 from robyn.openapi import OpenAPI, RouteOpenAPIMeta
-from robyn.processpool import run_processes
+from robyn.server_runner import run_server
 from robyn.reloader import compile_rust_files
 from robyn.responses import SSEMessage, SSEResponse, StreamingResponse, html, serve_file, serve_html
 from robyn.robyn import FunctionInfo, Headers, HttpMethod, Request, Response, WebSocketConnector, get_version
@@ -994,11 +992,7 @@ class Robyn(BaseRobyn):
         logger.info("Robyn version: %s", __version__)
         logger.info("Starting server at http://%s:%s", host, port)
 
-        allow_connection_pickling = getattr(mp, "allow_connection_pickling", None)
-        if callable(allow_connection_pickling):
-            allow_connection_pickling()
-
-        run_processes(
+        run_server(
             host,
             port,
             self.directories,
@@ -1009,7 +1003,6 @@ class Robyn(BaseRobyn):
             self.web_socket_router.get_routes(),
             self.event_handlers,
             self.config.workers,
-            self.config.processes,
             self.response_headers,
             self.excluded_response_headers_paths,
             open_browser,

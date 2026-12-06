@@ -9,9 +9,9 @@ class Config:
         parser.add_argument(
             "--processes",
             type=int,
-            default=None,
+            default=1,
             required=False,
-            help="Choose the number of processes. [Default: 1]",
+            help="Deprecated compatibility option. Robyn always runs in one process; only 1 is accepted.",
         )
         parser.add_argument(
             "--workers",
@@ -88,7 +88,7 @@ class Config:
         args, unknown_args = parser.parse_known_args()
         self.fast = args.fast
         self.dev = args.dev
-        self.processes = args.processes
+        self.processes = 1  # Retained for callers inspecting the legacy Config attribute.
         self.workers = args.workers
         self.create = args.create
         self.docs = args.docs
@@ -101,14 +101,13 @@ class Config:
         self.log_level = args.log_level
 
         if self.fast:
-            # doing this here before every other check
-            # so that processes, workers and log_level can be overridden
-            cpu_count: int = os.cpu_count() or 1
-            self.processes = self.processes or ((cpu_count * 2) + 1) or 1
+            # Fast mode tunes native HTTP worker threads; the server remains single-process.
             self.workers = self.workers or 2
             self.log_level = self.log_level or "WARNING"
 
-        self.processes = self.processes or 1
+        if args.processes != 1:
+            parser.error("--processes is no longer supported; Robyn runs in exactly one process")
+
         self.workers = self.workers or 1
 
         # find something that ends with .py in unknown_args
@@ -120,8 +119,8 @@ class Config:
         if self.fast and self.dev:
             raise ValueError("--fast and --dev shouldn't be used together")
 
-        if self.dev and (self.processes != 1 or self.workers != 1):
-            raise ValueError("--processes and --workers shouldn't be used with --dev")
+        if self.dev and self.workers != 1:
+            raise ValueError("--workers shouldn't be used with --dev")
 
         if self.dev and self.log_level is None:
             self.log_level = "DEBUG"
