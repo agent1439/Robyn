@@ -300,8 +300,10 @@ async def _exercise_http3(port: int):
         exercise_connection("connection-b"),
     )
 
-    parallel_thread_ids = []
-    for responses in (first, second):
+    for responses, expected_group in (
+        (first, "connection-a"),
+        (second, "connection-b"),
+    ):
         sync_status, sync_body = responses[0]
         async_status, async_body = responses[1]
         echo_status, echo_body = responses[2]
@@ -330,7 +332,7 @@ async def _exercise_http3(port: int):
         assert stream_body == b"robyn-http3-stream"
         assert all(status == 200 for status, _ in parallel_results)
         parallel_infos = [info for _, info in parallel_results]
-        assert all(info["group"] == ("connection-a" if responses is first else "connection-b") for info in parallel_infos)
+        assert all(info["group"] == expected_group for info in parallel_infos)
         assert all(info["thread_id"] > 0 for info in parallel_infos)
         if os.environ.get("ROBYN_HTTP3_EXPECT_FREE_THREADED") == "1":
             # The aioquic client may run on standard CPython while this
@@ -338,8 +340,11 @@ async def _exercise_http3(port: int):
             # values reported by the server handler, not by the client.
             assert all(info["gil_disabled_build"] is True for info in parallel_infos)
             assert all(info["gil_enabled"] is False for info in parallel_infos)
-        # Both parallel requests are streams on this same QUIC connection.
+        # Both parallel requests are streams on this same QUIC connection,
+        # and Python ran them on distinct native threads.
         assert len({info["thread_id"] for info in parallel_infos}) == 2
+    assert first[7] is None
+    assert second[7] is None
         assert responses[7] is None
 
 
