@@ -48,7 +48,6 @@ pub(crate) fn start(
     keyfile: String,
     workers: usize,
     max_payload_size: usize,
-    max_in_flight_requests: usize,
     router: Arc<HttpRouter>,
     const_router: Arc<ConstRouter>,
     middleware_router: Arc<MiddlewareRouter>,
@@ -56,7 +55,6 @@ pub(crate) fn start(
     global_response_headers: Arc<Headers>,
     excluded_response_headers_paths: Option<Vec<String>>,
     task_locals: Arc<TaskLocals>,
-    request_slots: Arc<Semaphore>,
 ) -> Result<()> {
     // Report listener setup synchronously to Python. The QUIC runtime remains
     // on its own native thread, but app.start() only succeeds once TLS is
@@ -157,6 +155,7 @@ async fn serve(
     certfile: String,
     keyfile: String,
     max_payload_size: usize,
+    max_in_flight_requests: usize,
     router: Arc<HttpRouter>,
     const_router: Arc<ConstRouter>,
     middleware_router: Arc<MiddlewareRouter>,
@@ -235,6 +234,7 @@ async fn serve_connection(
     global_response_headers: Arc<Headers>,
     excluded_response_headers_paths: Option<Vec<String>>,
     task_locals: Arc<TaskLocals>,
+    request_slots: Arc<Semaphore>,
 ) -> Result<()> {
     let remote_address = quic_connection.remote_address();
     let transport = H3QuinnConnection::new(quic_connection);
