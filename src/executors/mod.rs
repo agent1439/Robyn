@@ -21,14 +21,15 @@ use crate::types::{
     MiddlewareReturn,
 };
 
-/// Cached `orjson.dumps` callable. Resolved once at first use, reused across
-/// every request that returns a bare `dict`/`list` from its handler.
-static ORJSON_DUMPS: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
+/// Cached standard-library JSON encoder. Resolved once and reused by the
+/// native response fast path so `dict` and `list` handlers avoid creating
+/// a Python `Response` object.
+static JSON_DUMPS: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
 
-fn orjson_dumps<'py>(py: Python<'py>) -> PyResult<&'py Bound<'py, PyAny>> {
-    Ok(ORJSON_DUMPS
+fn json_dumps<'py>(py: Python<'py>) -> PyResult<&'py Bound<'py, PyAny>> {
+    Ok(JSON_DUMPS
         .get_or_try_init(py, || -> PyResult<Py<PyAny>> {
-            Ok(py.import("orjson")?.getattr("dumps")?.unbind())
+            Ok(py.import("json")?.getattr("dumps")?.unbind())
         })?
         .bind(py))
 }
@@ -78,7 +79,7 @@ fn response_from_bytes(body: Vec<u8>, headers: Headers) -> Response {
 /// Try every fast path before falling back to the generic `FromPyObject for
 /// Response` conversion. Order matters:
 ///   1. `#[pyclass] Response`  — read fields from the Rust struct directly.
-///   2. `dict`/`list`          — hand to orjson, skip Python-side wrapping.
+///   2. `dict`/`list`          — serialize with the standard library, skip Python-side response wrapping.
 ///   3. `str`/`bytes`          — wrap in a preset Response.
 ///   4. `StreamingResponse`    — existing extract path.
 ///   5. Fallback               — `FromPyObject` chain (handles subclasses).
@@ -106,14 +107,18 @@ fn extract_response_type_fast(output: &Bound<'_, PyAny>) -> PyResult<ResponseTyp
         }));
     }
 
-    // 2. Bare dict/list — serialize via orjson directly in Rust.
+    // 2. Bare dict/list — serialize using the cached standard-library JSON encoder.
     //    Uses subclass-aware `downcast` to match the Python router's
-    //    `isinstance(res, (dict, list, ...))` check; orjson serializes
+    //    `isinstance(res, (dict, list, ...))` check; the JSON encoder serializes
     //    dict/list subclasses as their base type by default.
     if output.downcast::<PyDict>().is_ok() || output.downcast::<PyList>().is_ok() {
-        let dumps = orjson_dumps(py)?;
-        let encoded = dumps.call1((output,))?;
-        let bytes = encoded.downcast::<PyBytes>()?.as_bytes().to_vec();
+        let dumps = json_dumps(py)?;
+        let kwargs = PyDict::new(py);
+        kwargs.set_item("ensure_ascii", false)?;
+        kwargs.set_item("separators", (",", ":"))?;
+        kwargs.set_item("allow_nan", false)?;
+        let encoded = dumps.call((output,), Some(&kwargs))?;
+        let bytes = encoded.extract::<String>()?.into_bytes();
         return Ok(ResponseType::Standard(response_from_bytes(
             bytes,
             json_headers(),
