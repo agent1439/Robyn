@@ -198,7 +198,12 @@ fn make_server_config(
     let mut transport = quinn::TransportConfig::default();
     transport
         .max_concurrent_bidi_streams(quinn::VarInt::from_u32(128))
-        .max_concurrent_uni_streams(quinn::VarInt::from_u32(64));
+        .max_concurrent_uni_streams(quinn::VarInt::from_u32(64))
+        // QUIC DATAGRAM frames are not flow-controlled. Keep both queues
+        // explicitly bounded per connection, independently of WebTransport's
+        // own bounded Python-facing handoff queues.
+        .datagram_receive_buffer_size(Some(64 * 1024))
+        .datagram_send_buffer_size(64 * 1024);
     config.transport_config(Arc::new(transport));
 
     // Bound half-open connection state as well as accepted connection tasks.
