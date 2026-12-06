@@ -38,9 +38,13 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      - name: Install HTTP/3-enabled load generator
+      - name: Install pinned HTTP/3-enabled load generator
         run: |
-          cargo install oha --version 1.17.0 --features http3 --locked --jobs 2
+          mkdir -p "$HOME/.local/bin"
+          curl -fsSL https://github.com/hatoo/oha/releases/download/v1.17.0/oha-linux-amd64 -o "$HOME/.local/bin/oha"
+          echo "85c6eb980b8c8bd513b2dd96fafd8f9863249ea653606bae1ca2e3a75c43d2  $HOME/.local/bin/oha" | sha256sum --check
+          chmod +x "$HOME/.local/bin/oha"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
           oha --version
           oha --help | grep -E "HTTP version.*3|0.9, 1.0, 1.1, 2, 3"
 
