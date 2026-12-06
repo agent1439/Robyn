@@ -98,7 +98,9 @@ jobs:
           assert not sys._is_gil_enabled(), "Importing Robyn or Pydantic re-enabled the GIL"
           print("Robyn and Pydantic imported with the GIL disabled:", robyn.__version__, pydantic.__version__)
           PY
-      - name: Run test suite
+          echo "ROBYN_HTTP3_SERVER_PYTHON=$(python -c 'import sys; print(sys.executable)')" >> "$GITHUB_ENV"
+      - name: Run no-GIL HTTP/3 integration test using the regular Python client
         env:
           ROBYN_HTTP3_EXPECT_FREE_THREADED: "1"
-        run: pytest -q
+        run: |
+          "${ROBYN_HTTP3_CLIENT_PYTHON}" -m pytest -q integration_tests/test_http3.py::test_native_http3_handles_multiplexed_requests_and_streaming

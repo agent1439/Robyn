@@ -347,8 +347,9 @@ def test_native_http3_handles_multiplexed_requests_and_streaming():
         env["ROBYN_HTTP3_TEST_KEY"] = str(keyfile)
         log_file = tempfile.TemporaryFile(mode="w+t")
 
+        server_python = os.environ.get("ROBYN_HTTP3_SERVER_PYTHON", sys.executable)
         process = subprocess.Popen(
-            [sys.executable, str(app_file)],
+            [server_python, str(app_file)],
             cwd=str(repo_root),
             env=env,
             stdout=log_file,
