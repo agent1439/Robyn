@@ -180,8 +180,8 @@ impl Request {
         mut payload: web::Payload,
         global_headers: &Headers,
     ) -> Result<Self, Error> {
-        let form_data: HashMap<String, String> = HashMap::new();
-        let files = HashMap::new();
+        let mut form_data: HashMap<String, String> = HashMap::new();
+        let mut files = HashMap::new();
         let headers = Headers::from_actix_headers(req.headers());
 
         let body: Vec<u8> = if headers.contains(String::from("content-type"))

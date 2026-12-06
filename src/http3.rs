@@ -200,14 +200,11 @@ async fn serve_connection(
     let remote_address = quic_connection.remote_address();
     let transport = H3QuinnConnection::new(quic_connection);
     let mut builder = h3::server::builder();
-    // Advertise the standard HTTP/3 extension settings needed by WebTransport.
-    // The WebTransport session dispatcher is registered separately from ordinary
-    // HTTP routes; HTTP/3 itself works even when an application has no WT routes.
-    builder
-        .enable_extended_connect(true)
-        .enable_datagram(true)
-        .enable_webtransport(true)
-        .max_webtransport_sessions(100);
+    // Extended CONNECT is enabled at the HTTP/3 layer, but WebTransport and
+    // H3 datagrams are intentionally not advertised until Robyn has a complete
+    // session/stream/datagram dispatch path. Advertising settings without
+    // implementing them would break protocol negotiation with clients.
+    builder.enable_extended_connect(true);
 
     let mut connection = builder.build(transport).await.context("failed to initialize HTTP/3 connection")?;
 
@@ -251,7 +248,6 @@ async fn serve_connection(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 type H3RequestStream = h3::server::RequestStream<H3BidiStream<Bytes>, Bytes>;
 
 async fn handle_request(

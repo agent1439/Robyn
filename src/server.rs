@@ -336,10 +336,7 @@ impl Server {
         keyfile: String,
         workers: usize,
     ) -> PyResult<()> {
-        if HTTP3_STARTED
-            .compare_exchange(false, true, SeqCst, Relaxed)
-            .is_err()
-        {
+        if HTTP3_STARTED.load(Relaxed) {
             return Ok(());
         }
 
@@ -358,6 +355,10 @@ impl Server {
                 ))
             })?;
 
+        HTTP3_STARTED
+            .compare_exchange(false, true, SeqCst, Relaxed)
+            .map_err(|_| PyRuntimeError::new_err("HTTP/3 listener has already been started"))?;
+
         crate::http3::start(
             host,
             port,
@@ -373,7 +374,10 @@ impl Server {
             self.excluded_response_headers_paths.clone(),
             task_locals,
         )
-        .map_err(|error| PyRuntimeError::new_err(format!("Failed to start HTTP/3: {error:#}")))
+        .map_err(|error| {
+            HTTP3_STARTED.store(false, Relaxed);
+            PyRuntimeError::new_err(format!("Failed to start HTTP/3: {error:#}"))
+        })
     }
 
     pub fn add_directory(
