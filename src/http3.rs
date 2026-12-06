@@ -1048,13 +1048,6 @@ async fn handle_request(
         body.extend_from_slice(&bytes);
     }
 
-    let mut headers = Headers::new(None);
-    for (name, value) in request.headers() {
-        if let Ok(value) = value.to_str() {
-            headers.append(name.as_str().to_owned(), value.to_owned());
-        }
-    }
-
     let method = request.method().as_str().to_owned();
     let http_method = match HttpMethod::from_token(&method) {
         Ok(method) => method,
@@ -1102,6 +1095,15 @@ async fn handle_request(
             return Ok(());
         }
     };
+
+    // Dynamic routes need Robyn's request-header wrapper; cached constant
+    // responses above intentionally skip this per-request allocation.
+    let mut headers = Headers::new(None);
+    for (name, value) in request.headers() {
+        if let Ok(value) = value.to_str() {
+            headers.append(name.as_str().to_owned(), value.to_owned());
+        }
+    }
 
     let uri = request.uri();
     let scheme = uri.scheme_str().unwrap_or("https").to_owned();
