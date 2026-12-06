@@ -92,7 +92,6 @@ pydantic = ["pydantic"]
 all = ["jinja2", "pydantic"]
 fast-json = ["orjson"]
 uvloop = ["uvloop"]
-fast-json = ["orjson"]
 
 [tool.poetry.group.dev]
 optional = true
