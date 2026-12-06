@@ -17,7 +17,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: http3-benchmark-${{ github.ref }}
+  group: http3-benchmark-${{ github.ref }}-${{ github.sha }}
   cancel-in-progress: false
 
 jobs:
