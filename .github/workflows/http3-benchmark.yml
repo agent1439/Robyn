@@ -40,7 +40,7 @@ jobs:
 
       - name: Install HTTP/3-enabled load generator
         run: |
-          cargo install oha --version 1.16.0 --features http3 --locked --jobs 2
+          cargo install oha --version 1.17.0 --features http3 --locked --jobs 2
           oha --version
           oha --help | grep -E "HTTP version.*3|0.9, 1.0, 1.1, 2, 3"
 
