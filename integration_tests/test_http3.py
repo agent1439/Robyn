@@ -155,6 +155,17 @@ def _make_http3_protocol():
         async def exercise_webtransport(self, port: int, path: str):
             session_id = await self.open_webtransport(port, path)
 
+            # Ordinary HTTP/3 requests must remain multiplexable on the same
+            # QUIC connection after WebTransport CONNECT has been accepted.
+            status, body = await self.request(port, "/sync")
+            if status != 200 or json.loads(body) != {
+                "protocol": "HTTP/3",
+                "kind": "sync",
+            }:
+                raise AssertionError(
+                    f"ordinary HTTP/3 request failed during WebTransport: {status}, {body!r}"
+                )
+
             # Open a client-initiated bidirectional WebTransport stream and
             # verify the Python handler can read, write and finish it.
             stream_id = self.http.create_webtransport_stream(session_id)
