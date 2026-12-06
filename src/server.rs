@@ -149,23 +149,22 @@ impl Server {
         // startup callbacks are driven on the application's own event loop.
         let task_locals = TASK_LOCALS.get().unwrap().clone_ref(_py);
         if let Some(function) = startup_handler {
-            let startup_result: PyResult<()> = if function.is_async {
-                let awaitable = function.handler.bind(_py).call0()?;
-                let future = pyo3_async_runtimes::into_future_with_locals(
-                    &task_locals.clone_ref(_py),
-                    awaitable,
-                )
-                .map_err(|error| PyRuntimeError::new_err(format!(
-                    "Failed to schedule startup handler: {error}"
-                )))?;
-                pyo3_async_runtimes::tokio::run_until_complete(
-                    task_locals.event_loop(_py),
-                    future,
-                )
-                .map(|_| ())
-            } else {
-                function.handler.call0(_py).map(|_| ())
-            };
+            let startup_result: PyResult<()> = (|| {
+                if function.is_async {
+                    let awaitable = function.handler.bind(_py).call0()?;
+                    let future = pyo3_async_runtimes::into_future_with_locals(
+                        &task_locals.clone_ref(_py),
+                        awaitable,
+                    )?;
+                    pyo3_async_runtimes::tokio::run_until_complete(
+                        task_locals.event_loop(_py),
+                        future,
+                    )
+                    .map(|_| ())
+                } else {
+                    function.handler.call0(_py).map(|_| ())
+                }
+            })();
 
             if let Err(error) = startup_result {
                 STARTED.store(false, Relaxed);
@@ -387,9 +386,6 @@ impl Server {
     /// dispatcher with the TCP listener. HTTP/3 requires a TLS certificate
     /// and private key because QUIC mandates TLS 1.3.
     #[pyo3(signature = (host, port, certfile, keyfile, workers=1))]
-    /// Configure the native HTTP/3 + QUIC listener.
-    ///
-    /// The listener is started after the application startup handler completes,
     /// Configure the native HTTP/3 + QUIC listener.
     ///
     /// The listener starts after the application startup handler completes.
