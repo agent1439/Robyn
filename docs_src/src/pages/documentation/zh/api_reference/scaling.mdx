@@ -1,25 +1,38 @@
-## 多核扩展
+## 单进程扩展
 
-蝙蝠侠学习了如何利用多核资源来提升应用程序的性能。他使用了以下命令来启动多进程和多线程：
+Robyn 的每个服务实例都在**一个操作系统进程**中运行，使用一个 Python 解释器和共享的应用状态。Robyn 不会创建 Python worker 子进程，也不会通过进程池分发监听套接字。
 
-<Row>
-  <Col>
-  </Col>
-  <Col sticky>
-    <CodeGroup title="Request">
+并发由 Rust 运行时中的原生线程提供：
 
-      ```python
-      python3 app.py --workers=N --process=M
-      ```
-    </CodeGroup>
+- TCP worker 线程处理 HTTP/1.1 和 HTTP/2 连接。
+- 启用 HTTP/3 时，独立的 Tokio 多线程运行时处理 HTTP/3/QUIC 连接。
+- 同步 Python 路由和中间件处理函数会提交到有界阻塞线程池。
+- 异步 Python 处理函数运行在应用的 asyncio 事件循环中，可以在等待 I/O 时并发推进。
 
-  </Col>
-</Row>
+在启用 GIL 的常规 CPython 中，增加线程数不会让 CPU 密集型 Python 字节码并行执行。使用 free-threaded CPython（例如 CPython 3.15t）时，若原生扩展兼容 free-threading 且应用代码具备线程安全性，同步处理函数才可以在多个原生线程上真正并行执行。异步处理函数仍共享同一个 asyncio 事件循环。
+
+## 配置 worker 线程
+
+使用 `--workers` 配置 TCP 原生 worker 线程：
+
+```bash
+# Robyn 的快速预设，仍然是单进程
+python3 app.py --fast
+
+# 显式设置 worker 线程数
+python3 app.py --workers 2
+```
+
+启用 HTTP/3 时，`http3_workers` 默认继承 TCP 的 worker 数量，也可以在 `app.start()` 中单独配置。对于 CPU 受限的主机，请从较小的线程数开始，并根据真实工作负载测量吞吐量、延迟、CPU 和内存。
+
+`--processes` 仅为兼容旧脚本而保留；唯一允许的值是 `1`。大于 `1` 的值会被拒绝。
+
+## 水平扩展
+
+当单个实例不足以满足容量或隔离要求时，可以在外部负载均衡器或容器编排系统后运行多个独立的 Robyn 实例。每个实例仍然是单进程服务；这属于水平复制，而不是 Robyn 的多进程 worker 池。
 
 ---
 
 ## 下一步
-
-掌握了多核扩展技术后，蝙蝠侠希望进一步探索 Robyn 框架的高级特性。Robyn 随即向他介绍了一些更为复杂和强大的功能。
 
 - [高级特性](/documentation/zh/api_reference/advanced_features)

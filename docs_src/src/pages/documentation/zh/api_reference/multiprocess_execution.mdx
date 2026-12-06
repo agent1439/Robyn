@@ -1,62 +1,33 @@
 export const description =
-  '在此页面中，我们将深入探讨如何通过不同的接口实现符合预期的交互。'
+  '了解 Robyn 的单进程多线程执行模型，以及如何保护处理函数共享的可变状态。'
 
-## 多进程
+## 单进程多线程执行
 
-蝙蝠侠对 Robyn 多进程环境中变量的行为产生了好奇。
+Robyn 在一个操作系统进程中运行。Rust HTTP 运行时使用原生 worker 线程并发处理请求；它不会启动 Python worker 子进程，也不会创建进程池。
 
-Robyn 向他保证，确实支持在多进程环境中共享变量。换句话说，处理程序可以分派到多个线程中。
+在启用 GIL 的 CPython 中，CPU 密集型 Python 字节码仍受 GIL 限制。在 free-threaded CPython 中，兼容的原生扩展和线程安全的应用代码可以让同步 Python 处理函数在不同原生线程上并行执行。
 
-在多进程环境中，任何使用的变量都会在多个进程之间共享。
+### 保护共享可变状态
 
-然而，默认情况下，在 Robyn 中使用多线程时，变量并不受到多线程访问的保护。
+处理函数可能并发执行。访问共享可变状态时，请使用线程同步原语，例如 `threading.Lock`。不要使用 `multiprocessing.Value` 来保护同一进程内多个线程共享的状态。
 
-<Row>
-<Col>
+```python
+from threading import Lock
 
-如果需要在进程内保护某个变量，并希望多个线程能够访问该变量，可以使用 <a href="https://docs.python.org/3/library/multiprocessing.html#multiprocessing.Value">`multiprocessing.Value`</a> 来实现所需的保护。
+from robyn import Robyn
 
-</Col>
-  <Col sticky>
+app = Robyn(__file__)
+count = 0
+count_lock = Lock()
 
-    <CodeGroup title="Request" tag="GET" label="/hello_world">
+@app.get("/")
+def index():
+    global count
+    with count_lock:
+        count += 1
+        return {"count": count}
 
-    ```python
-        import threading
-        import time
-        from multiprocessing import Value
+app.start()
+```
 
-        from robyn import Robyn, Request
-
-        app = Robyn(__file__)
-
-        count: Value = Value("i", 0)
-
-        def counter():
-            while True:
-                count.value += 1
-                time.sleep(0.2)
-                print(count.value, "added 1")
-
-        @app.get("/")
-        def index(request: Request):
-            return f"{count.value}"
-
-        threading.Thread(target=counter, daemon=True).start()
-
-        app.start()
-    ```
-
-    </CodeGroup>
-
-  </Col>
-</Row>
----
-
-## 下一步
-
-蝙蝠侠还想了解是否可以直接在 Robyn 的代码库中使用 Rust。
-
-Robyn 随即向他介绍了如何在 Robyn 中使用 Rust。
-
-[直接使用 Rust](/documentation/zh/api_reference/using_rust_directly)
+`--workers` 控制原生 HTTP worker 线程，不会创建额外的操作系统进程。
