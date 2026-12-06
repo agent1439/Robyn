@@ -32,13 +32,17 @@ def test_start_dev_server():
         mock_setup_reloader.assert_called_once()
 
 
-def test_start_app_normally():
+def test_start_app_normally_executes_in_current_process(tmp_path, monkeypatch):
+    script = tmp_path / "app.py"
+    script.write_text("value = 42\\n", encoding="utf-8")
     config = MagicMock()
-    config.dev = False
-    config.parser.parse_known_args.return_value = (MagicMock(), [])
-    with patch("robyn.cli.subprocess.run") as mock_run:
+    config.file_path = str(script)
+
+    monkeypatch.setattr("sys.argv", ["robyn", str(script), "--app-flag"])
+    with patch("robyn.cli.runpy.run_path") as mock_run_path:
         start_app_normally(config)
-        mock_run.assert_called_once()
+        mock_run_path.assert_called_once_with(str(script), run_name="__main__")
+        assert __import__("sys").argv == ["robyn", str(script), "--app-flag"]
 
 
 # Integration tests

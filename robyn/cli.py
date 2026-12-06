@@ -1,6 +1,6 @@
 import os
 import shutil
-import subprocess
+import runpy
 import sys
 import webbrowser
 from pathlib import Path
@@ -91,13 +91,34 @@ def start_dev_server(config: Config, file_path: str | None = None):
 
 
 def start_app_normally(config: Config):
-    command = [sys.executable]
+    """Execute the user application in this process.
 
-    for arg in sys.argv[1:]:
-        command.append(arg)
+    Robyn's runtime is single-process. The CLI must therefore not launch a
+    second Python interpreter just to execute the application file.
+    """
+    script_path = Path(config.file_path).resolve()
+    if not script_path.is_file():
+        raise FileNotFoundError(f"Robyn application file does not exist: {script_path}")
 
-    # Run the subprocess
-    subprocess.run(command, start_new_session=False)
+    original_argv = sys.argv[:]
+    try:
+        # Keep only application arguments after the script path. CLI flags
+        # consumed by Config remain Robyn options and are not passed through.
+        args = original_argv[1:]
+        try:
+            script_index = next(
+                index for index, value in enumerate(args)
+                if Path(value).resolve() == script_path
+            )
+        except StopIteration:
+            script_args = []
+        else:
+            script_args = args[script_index + 1 :]
+
+        sys.argv = [str(script_path), *script_args]
+        runpy.run_path(str(script_path), run_name="__main__")
+    finally:
+        sys.argv = original_argv
 
 
 def run():
