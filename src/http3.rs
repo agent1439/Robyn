@@ -23,7 +23,10 @@ use pyo3::{prelude::*, types::PyBytes};
 use pyo3_async_runtimes::TaskLocals;
 use quinn::{crypto::rustls::QuicServerConfig, Endpoint, ServerConfig as QuinnServerConfig};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
-use tokio::{runtime::Builder as RuntimeBuilder, sync::Semaphore};
+use tokio::{
+    runtime::{Builder as RuntimeBuilder, Runtime},
+    sync::{mpsc, OwnedSemaphorePermit, Semaphore},
+};
 
 use crate::{
     routers::{
@@ -44,6 +47,23 @@ use crate::{
 const ALPN_H3: &[u8] = b"h3";
 const MAX_HTTP3_HEADER_LIST_SIZE: u64 = 64 * 1024;
 const MAX_PENDING_HTTP3_REQUEST_HEADERS: usize = 128;
+const HTTP3_CONNECTION_QUEUE_CAPACITY: usize = 32;
+
+type Http3ConnectionWork = (quinn::Connection, OwnedSemaphorePermit);
+
+#[derive(Clone)]
+struct Http3ConnectionState {
+    max_payload_size: usize,
+    router: Arc<HttpRouter>,
+    const_router: Arc<ConstRouter>,
+    middleware_router: Arc<MiddlewareRouter>,
+    global_request_headers: Arc<Headers>,
+    global_response_headers: Arc<Headers>,
+    excluded_response_headers_paths: Option<Vec<String>>,
+    task_locals: Arc<TaskLocals>,
+    request_slots: Arc<Semaphore>,
+    webtransport_slots: Arc<Semaphore>,
+}
 
 /// Start the HTTP/3 listener in this process without blocking the Python event loop.
 #[allow(clippy::too_many_arguments)]
@@ -76,7 +96,7 @@ pub(crate) fn start(
                 .enable_all()
                 .build()
             {
-                Ok(runtime) => runtime,
+                Ok(runtime) => Arc::new(runtime),
                 Err(error) => {
                     let message = format!("failed to create HTTP/3 Tokio runtime: {error}");
                     let _ = ready_tx.send(Err(message.clone()));
@@ -86,10 +106,13 @@ pub(crate) fn start(
             };
 
             let setup_tx = ready_tx.clone();
-            let max_in_flight_requests = workers.max(1).saturating_mul(128);
-            // Python awaitables may produce !Send futures. Keep their HTTP/3
-            // dispatch tasks on a LocalSet while Tokio's worker and blocking
-            // pools continue to handle Send I/O work and synchronous handlers.
+            let worker_count = workers.max(1);
+            let max_in_flight_requests = worker_count.saturating_mul(128);
+            // The listener's LocalSet only performs QUIC handshakes and dispatches
+            // established connections. Each connection worker owns its own
+            // LocalSet because h3's connection driver and Python awaitables are
+            // !Send. This lets independent QUIC connections make progress on
+            // different native threads instead of serializing on one LocalSet.
             let local = tokio::task::LocalSet::new();
             let result = runtime.block_on(local.run_until(serve(
                 host,
@@ -98,6 +121,8 @@ pub(crate) fn start(
                 keyfile,
                 max_payload_size,
                 max_in_flight_requests,
+                worker_count,
+                Arc::clone(&runtime),
                 router,
                 const_router,
                 middleware_router,
@@ -174,6 +199,8 @@ async fn serve(
     keyfile: String,
     max_payload_size: usize,
     max_in_flight_requests: usize,
+    worker_count: usize,
+    runtime: Arc<Runtime>,
     router: Arc<HttpRouter>,
     const_router: Arc<ConstRouter>,
     middleware_router: Arc<MiddlewareRouter>,
@@ -209,7 +236,30 @@ async fn serve(
     // could starve the ordinary HTTP/3 request pool on a small server.
     let max_webtransport_sessions = (max_in_flight_requests / 8).max(1);
     let webtransport_slots = Arc::new(Semaphore::new(max_webtransport_sessions));
+
+    let connection_state = Http3ConnectionState {
+        max_payload_size,
+        router,
+        const_router,
+        middleware_router,
+        global_request_headers,
+        global_response_headers,
+        excluded_response_headers_paths,
+        task_locals,
+        request_slots,
+        webtransport_slots,
+    };
+    let mut connection_workers = Vec::with_capacity(worker_count);
+    for worker_index in 0..worker_count {
+        connection_workers.push(spawn_connection_worker(
+            worker_index,
+            Arc::clone(&runtime),
+            connection_state.clone(),
+        )?);
+    }
+
     let _ = ready_tx.send(Ok(()));
+    let mut next_worker = 0usize;
 
     while let Some(incoming) = endpoint.accept().await {
         let connection_permit = match Arc::clone(&connection_slots).try_acquire_owned() {
@@ -221,18 +271,13 @@ async fn serve(
                 continue;
             }
         };
-        let router = Arc::clone(&router);
-        let const_router = Arc::clone(&const_router);
-        let middleware_router = Arc::clone(&middleware_router);
-        let global_request_headers = Arc::clone(&global_request_headers);
-        let global_response_headers = Arc::clone(&global_response_headers);
-        let excluded_response_headers_paths = excluded_response_headers_paths.clone();
-        let request_slots = Arc::clone(&request_slots);
-        let webtransport_slots = Arc::clone(&webtransport_slots);
-        let task_locals = Arc::clone(&task_locals);
 
+        // TLS handshakes are asynchronous and bounded by the connection slot
+        // semaphore. Resolve them independently so one slow client cannot
+        // block accepting connections from other peers.
+        let worker = connection_workers[next_worker].clone();
+        next_worker = (next_worker + 1) % connection_workers.len();
         tokio::task::spawn_local(async move {
-            let _connection_permit = connection_permit;
             let connection = match incoming.await {
                 Ok(connection) => connection,
                 Err(error) => {
@@ -241,27 +286,62 @@ async fn serve(
                 }
             };
 
-            if let Err(error) = serve_connection(
-                connection,
-                max_payload_size,
-                router,
-                const_router,
-                middleware_router,
-                global_request_headers,
-                global_response_headers,
-                excluded_response_headers_paths,
-                task_locals,
-                request_slots,
-                webtransport_slots,
-            )
-            .await
-            {
-                warn!("HTTP/3 connection ended: {error:#}");
+            if let Err(error) = worker.try_send((connection, connection_permit)) {
+                let (connection, _permit) = match error {
+                    mpsc::error::TrySendError::Full(work) => work,
+                    mpsc::error::TrySendError::Closed(work) => work,
+                };
+                // A worker queue is deliberately bounded. Refuse rather than
+                // turning overload into an unbounded connection backlog.
+                connection.close(0u32.into(), b"HTTP/3 worker overloaded");
             }
         });
     }
 
     Ok(())
+}
+
+fn spawn_connection_worker(
+    worker_index: usize,
+    runtime: Arc<Runtime>,
+    state: Http3ConnectionState,
+) -> Result<mpsc::Sender<Http3ConnectionWork>> {
+    let (sender, mut receiver) =
+        mpsc::channel::<Http3ConnectionWork>(HTTP3_CONNECTION_QUEUE_CAPACITY);
+
+    thread::Builder::new()
+        .name(format!("robyn-http3-worker-{worker_index}"))
+        .spawn(move || {
+            let local = tokio::task::LocalSet::new();
+            runtime.block_on(local.run_until(async move {
+                while let Some((connection, connection_permit)) = receiver.recv().await {
+                    let state = state.clone();
+                    tokio::task::spawn_local(async move {
+                        let _connection_permit = connection_permit;
+                        if let Err(error) = serve_connection(
+                            connection,
+                            state.max_payload_size,
+                            state.router,
+                            state.const_router,
+                            state.middleware_router,
+                            state.global_request_headers,
+                            state.global_response_headers,
+                            state.excluded_response_headers_paths,
+                            state.task_locals,
+                            state.request_slots,
+                            state.webtransport_slots,
+                        )
+                        .await
+                        {
+                            warn!("HTTP/3 connection ended: {error:#}");
+                        }
+                    });
+                }
+            }));
+        })
+        .with_context(|| format!("failed to start HTTP/3 connection worker {worker_index}"))?;
+
+    Ok(sender)
 }
 
 #[allow(clippy::too_many_arguments)]
