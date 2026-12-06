@@ -274,9 +274,12 @@ async fn serve(
 
         // TLS handshakes are asynchronous and bounded by the connection slot
         // semaphore. Resolve them independently so one slow client cannot
-        // block accepting connections from other peers.
-        let worker = connection_workers[next_worker].clone();
+        // block accepting connections from other peers. Try every worker from
+        // the round-robin starting point so a busy long-lived session does not
+        // cause an avoidable refusal while another worker has queue capacity.
+        let start_worker = next_worker;
         next_worker = (next_worker + 1) % connection_workers.len();
+        let workers = connection_workers.clone();
         tokio::task::spawn_local(async move {
             let connection = match incoming.await {
                 Ok(connection) => connection,
@@ -286,12 +289,21 @@ async fn serve(
                 }
             };
 
-            if let Err(error) = worker.try_send((connection, connection_permit)) {
-                let (connection, _permit) = match error {
-                    mpsc::error::TrySendError::Full(work) => work,
-                    mpsc::error::TrySendError::Closed(work) => work,
-                };
-                // A worker queue is deliberately bounded. Refuse rather than
+            let mut work = Some((connection, connection_permit));
+            for offset in 0..workers.len() {
+                let worker_index = (start_worker + offset) % workers.len();
+                let pending = work.take().expect("connection work remains until queued");
+                match workers[worker_index].try_send(pending) {
+                    Ok(()) => return,
+                    Err(mpsc::error::TrySendError::Full(pending))
+                    | Err(mpsc::error::TrySendError::Closed(pending)) => {
+                        work = Some(pending);
+                    }
+                }
+            }
+
+            if let Some((connection, _permit)) = work {
+                // All bounded worker queues are saturated. Refuse rather than
                 // turning overload into an unbounded connection backlog.
                 connection.close(0u32.into(), b"HTTP/3 worker overloaded");
             }
@@ -977,15 +989,20 @@ async fn handle_request(
     excluded_response_headers_paths: Option<Vec<String>>,
     task_locals: Arc<TaskLocals>,
 ) -> Result<()> {
-    // Honor a valid bounded Content-Length hint to avoid repeated Vec
-    // growth for the common case. Never trust the header beyond the already
-    // enforced maximum request-body size.
+    // Reject a declared oversized body before receiving or allocating it.
+    // Content-Length is only a hint for capacity and early rejection; the
+    // streaming length check below remains authoritative for missing or false
+    // declarations.
+    if request_body_exceeds_limit(request.headers(), max_payload_size) {
+        send_empty_http3_response(stream, http::StatusCode::PAYLOAD_TOO_LARGE).await?;
+        return Ok(());
+    }
+
     let body_capacity = request
         .headers()
         .get(http::header::CONTENT_LENGTH)
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.parse::<usize>().ok())
-        .filter(|length| *length <= max_payload_size)
         .unwrap_or(0);
     let mut body = Vec::with_capacity(body_capacity);
     while let Some(mut chunk) = stream
@@ -995,12 +1012,7 @@ async fn handle_request(
     {
         let bytes = chunk.copy_to_bytes(chunk.remaining());
         if body.len().saturating_add(bytes.len()) > max_payload_size {
-            let response = http::Response::builder()
-                .status(http::StatusCode::PAYLOAD_TOO_LARGE)
-                .body(())
-                .unwrap();
-            stream.send_response(response).await?;
-            stream.finish().await?;
+            send_empty_http3_response(stream, http::StatusCode::PAYLOAD_TOO_LARGE).await?;
             return Ok(());
         }
         body.extend_from_slice(&bytes);
@@ -1078,6 +1090,14 @@ async fn handle_request(
     .await;
 
     send_response(stream, response, is_head_request).await
+}
+
+fn request_body_exceeds_limit(headers: &http::HeaderMap, max_payload_size: usize) -> bool {
+    headers
+        .get(http::header::CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<usize>().ok())
+        .is_some_and(|length| length > max_payload_size)
 }
 
 fn response_body_forbidden(status: u16, head_request: bool) -> bool {
@@ -1251,6 +1271,21 @@ mod tests {
         let headers = Headers::new(None);
         let response = response_to_http3(204, &headers, &Cookies::new());
         assert_eq!(response.status(), http::StatusCode::NO_CONTENT);
+    }
+
+    #[test]
+    fn declared_request_body_is_rejected_before_receiving_when_oversized() {
+        let mut headers = http::HeaderMap::new();
+        assert!(!request_body_exceeds_limit(&headers, 1024));
+
+        headers.insert(http::header::CONTENT_LENGTH, "1024".parse().unwrap());
+        assert!(!request_body_exceeds_limit(&headers, 1024));
+
+        headers.insert(http::header::CONTENT_LENGTH, "1025".parse().unwrap());
+        assert!(request_body_exceeds_limit(&headers, 1024));
+
+        headers.insert(http::header::CONTENT_LENGTH, "invalid".parse().unwrap());
+        assert!(!request_body_exceeds_limit(&headers, 1024));
     }
 
     #[test]

@@ -82,7 +82,7 @@ app.start(
 )
 ```
 
-Allow inbound UDP traffic on the HTTP/3 port in your firewall. Set `http3_port` to use a different UDP port. The HTTP/3 listener shares Robyn's route and middleware dispatcher with the TCP listener. Its Tokio worker pool defaults to the TCP `workers` setting; pass `http3_workers` to override it independently when tuning QUIC-side concurrency.
+Allow inbound UDP traffic on the HTTP/3 port in your firewall. Set `http3_port` to use a different UDP port. The HTTP/3 listener shares the dynamic route and middleware dispatcher with the TCP listener. QUIC connections are distributed across a bounded pool of per-worker local executors, while a shared Tokio runtime handles I/O and blocking Python calls. The HTTP/3 worker count defaults to the TCP `workers` setting; pass `http3_workers` to tune it independently. Directory/static mounts and WebSocket upgrade routes remain TCP-only.
 
 WebTransport is exposed through a CONNECT route. It uses HTTP/3 extended CONNECT, QUIC bidirectional/unidirectional streams, and unreliable QUIC datagrams:
 
