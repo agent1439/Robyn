@@ -21,7 +21,7 @@ from robyn.openapi import OpenAPI, RouteOpenAPIMeta
 from robyn.server_runner import run_server
 from robyn.reloader import compile_rust_files
 from robyn.responses import SSEMessage, SSEResponse, StreamingResponse, html, serve_file, serve_html
-from robyn.robyn import FunctionInfo, Headers, HttpMethod, Request, Response, WebSocketConnector, get_version
+from robyn.robyn import FunctionInfo, Headers, HttpMethod, Request, Response, WebSocketConnector, WebTransportSession, WebTransportStream, get_version
 from robyn.router import MiddlewareRouter, MiddlewareType, Router, WebSocketRouter
 from robyn.session import Session, SessionManager
 from robyn.testing import TestClient
@@ -348,6 +348,25 @@ class BaseRobyn(ABC):
                 return "Goodbye"
         """
         return create_websocket_decorator(self)(endpoint)
+
+    def web_transport(self, endpoint: str, auth_required: bool = False):
+        """Register an HTTP/3 WebTransport endpoint.
+
+        The handler receives request.webtransport or a typed
+        webtransport: WebTransportSession parameter. It can accept/open
+        bidirectional and unidirectional streams and send/receive datagrams.
+        """
+        def inner(handler):
+            return self.add_route(
+                HttpMethod.CONNECT,
+                endpoint,
+                handler,
+                auth_required=auth_required,
+                openapi_tags=["webtransport"],
+                include_in_schema=False,
+            )
+
+        return inner
 
     def _add_event_handler(self, event_type: Events, handler: Callable) -> None:
         logger.info("Added event %s handler", event_type)
@@ -1206,6 +1225,8 @@ __all__ = [
     "WebSocketConnector",
     "WebSocketAdapter",
     "WebSocketDisconnect",
+    "WebTransportSession",
+    "WebTransportStream",
     "JsonBody",
     "MCPApp",
     "TestClient",
