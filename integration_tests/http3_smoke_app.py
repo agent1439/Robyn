@@ -36,7 +36,9 @@ def parallel_sync_route(request):
         "group": group,
         "thread_id": threading.get_ident(),
         "gil_disabled_build": sysconfig.get_config_var("Py_GIL_DISABLED") == 1,
-        "gil_enabled": sys._is_gil_enabled() if hasattr(sys, "_is_gil_enabled") else None,
+        "gil_enabled": (
+            sys._is_gil_enabled() if hasattr(sys, "_is_gil_enabled") else None
+        ),
     }
 
 
