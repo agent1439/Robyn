@@ -82,7 +82,28 @@ app.start(
 )
 ```
 
-Allow inbound UDP traffic on the HTTP/3 port in your firewall. Set `http3_port` to use a different UDP port. The HTTP/3 listener shares Robyn's route and middleware dispatcher with the TCP listener. Its Tokio worker pool defaults to one thread; increase `http3_workers` separately from TCP's `workers` setting when QUIC-side Python handler concurrency needs more CPU capacity. HTTP/3 is currently opt-in; WebTransport sessions, WebTransport streams, and QUIC datagrams are not exposed by the Python API yet.
+Allow inbound UDP traffic on the HTTP/3 port in your firewall. Set `http3_port` to use a different UDP port. The HTTP/3 listener shares Robyn's route and middleware dispatcher with the TCP listener. Its Tokio worker pool defaults to one thread; increase `http3_workers` separately from TCP's `workers` setting when QUIC-side Python handler concurrency needs more CPU capacity.
+
+WebTransport is exposed through a CONNECT route. It uses HTTP/3 extended CONNECT, QUIC bidirectional/unidirectional streams, and unreliable QUIC datagrams:
+
+```python
+from robyn import Robyn, WebTransportSession
+
+app = Robyn(__file__)
+
+@app.web_transport("/transport")
+async def transport(session: WebTransportSession):
+    stream = await session.accept_bi()
+    message = await stream.read()
+    await stream.write(message)
+    await stream.finish()
+
+    # Datagrams are independent of stream ordering and may be dropped.
+    datagram = await session.recv_datagram()
+    await session.send_datagram(datagram)
+```
+
+A WebTransport handler can also use `request.webtransport`. A session remains alive for the lifetime of its handler; return from the handler closes the session. The current h3-webtransport integration is experimental and accepts one WebTransport session per QUIC connection. Interoperability must be checked with clients compatible with the draft version implemented by the underlying h3-webtransport crate.
 
 ### 🏃 Run your code
 
