@@ -279,7 +279,7 @@ where
     for<'py> <T as IntoPyObject<'py>>::Error: std::fmt::Debug,
 {
     if function.is_async {
-        let output: Py<PyAny> = Python::with_gil(|py| -> PyResult<_> {
+        let output: Py<PyAny> = Python::attach(|py| -> PyResult<_> {
             let coroutine = get_function_output(function, py, input)?;
             let awaitable = match context {
                 Some(ctx) => wrap_coro_in_context(py, ctx.bind(py), coroutine)?,
@@ -289,7 +289,7 @@ where
         })?
         .await?;
 
-        Python::with_gil(|py| -> Result<MiddlewareReturn> {
+        Python::attach(|py| -> Result<MiddlewareReturn> {
             // Try response extraction first, then request
             match output.extract::<Response>(py) {
                 Ok(response) => Ok(MiddlewareReturn::Response(response)),
@@ -300,7 +300,7 @@ where
             }
         })
     } else {
-        Python::with_gil(|py| -> Result<MiddlewareReturn> {
+        Python::attach(|py| -> Result<MiddlewareReturn> {
             let output = match context {
                 Some(ctx) => get_function_output_in_context(function, py, ctx.bind(py), input)?,
                 None => get_function_output(function, py, input)?,
@@ -471,7 +471,7 @@ pub async fn execute_after_middleware_function(
     context: Option<&Py<PyAny>>,
 ) -> Result<MiddlewareReturn> {
     if function.is_async {
-        let output: Py<PyAny> = Python::with_gil(|py| -> PyResult<_> {
+        let output: Py<PyAny> = Python::attach(|py| -> PyResult<_> {
             let coroutine = get_function_output_with_two_args(function, py, request, response)?;
             let awaitable = match context {
                 Some(ctx) => wrap_coro_in_context(py, ctx.bind(py), coroutine)?,
@@ -481,7 +481,7 @@ pub async fn execute_after_middleware_function(
         })?
         .await?;
 
-        Python::with_gil(|py| -> Result<MiddlewareReturn> {
+        Python::attach(|py| -> Result<MiddlewareReturn> {
             // Try response extraction first, then request
             match output.extract::<Response>(py) {
                 Ok(response) => Ok(MiddlewareReturn::Response(response)),
@@ -492,7 +492,7 @@ pub async fn execute_after_middleware_function(
             }
         })
     } else {
-        Python::with_gil(|py| -> Result<MiddlewareReturn> {
+        Python::attach(|py| -> Result<MiddlewareReturn> {
             let output = match context {
                 Some(ctx) => get_function_output_with_two_args_in_context(
                     function,
@@ -522,7 +522,7 @@ pub async fn execute_http_function(
     context: Option<&Py<PyAny>>,
 ) -> PyResult<ResponseType> {
     if function.is_async {
-        let output = Python::with_gil(|py| -> PyResult<_> {
+        let output = Python::attach(|py| -> PyResult<_> {
             let coroutine = get_function_output(function, py, request)?;
             let awaitable = match context {
                 Some(ctx) => wrap_coro_in_context(py, ctx.bind(py), coroutine)?,
@@ -532,9 +532,9 @@ pub async fn execute_http_function(
         })?
         .await?;
 
-        Python::with_gil(|py| extract_response_type(output, py))
+        Python::attach(|py| extract_response_type(output, py))
     } else {
-        Python::with_gil(|py| {
+        Python::attach(|py| {
             let output = match context {
                 Some(ctx) => get_function_output_in_context(function, py, ctx.bind(py), request)?,
                 None => get_function_output(function, py, request)?,
@@ -560,7 +560,7 @@ pub async fn execute_startup_handler(
 ) -> Result<()> {
     if let Some(function) = event_handler {
         if function.is_async {
-            Python::with_gil(|py| {
+            Python::attach(|py| {
                 pyo3_async_runtimes::into_future_with_locals(
                     task_locals,
                     function.handler.bind(py).call0()?,
@@ -568,7 +568,7 @@ pub async fn execute_startup_handler(
             })?
             .await?;
         } else {
-            Python::with_gil(|py| function.handler.call0(py))?;
+            Python::attach(|py| function.handler.call0(py))?;
         }
     }
     Ok(())

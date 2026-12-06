@@ -121,7 +121,7 @@ impl Server {
         let excluded_response_headers_paths = self.excluded_response_headers_paths.clone();
 
         let _ = TASK_LOCALS.get_or_try_init(|| {
-            Python::with_gil(|py| {
+            Python::attach(|py| {
                 pyo3_async_runtimes::TaskLocals::new(event_loop.clone().into()).copy_context(py)
             })
         });
@@ -138,7 +138,7 @@ impl Server {
 
         thread::spawn(move || {
             actix_web::rt::System::new().block_on(async move {
-                let task_locals = Python::with_gil(|py| TASK_LOCALS.get().unwrap().clone_ref(py));
+                let task_locals = Python::attach(|py| TASK_LOCALS.get().unwrap().clone_ref(py));
                 execute_startup_handler(startup_handler, &task_locals)
                     .await
                     .unwrap();
@@ -214,7 +214,7 @@ impl Server {
                             web::get().to(move |stream: web::Payload, req: HttpRequest| {
                                 let endpoint_copy = endpoint_for_closure.clone();
                                 let task_locals =
-                                    Python::with_gil(|py| TASK_LOCALS.get().unwrap().clone_ref(py));
+                                    Python::attach(|py| TASK_LOCALS.get().unwrap().clone_ref(py));
                                 start_web_socket(
                                     req,
                                     stream,
@@ -264,7 +264,7 @@ impl Server {
                                 // Normal path: dynamic routes (and const routes when middlewares exist) require Python
                                 let req_ref = req.clone();
                                 let task_locals =
-                                    Python::with_gil(|py| TASK_LOCALS.get().unwrap().clone_ref(py));
+                                    Python::attach(|py| TASK_LOCALS.get().unwrap().clone_ref(py));
                                 let response = pyo3_async_runtimes::tokio::scope_local(
                                     task_locals,
                                     async move {
@@ -302,7 +302,7 @@ impl Server {
             if let Some(function) = shutdown_handler {
                 if function.is_async {
                     let task_locals =
-                        Python::with_gil(|py| TASK_LOCALS.get().unwrap().clone_ref(py));
+                        Python::attach(|py| TASK_LOCALS.get().unwrap().clone_ref(py));
 
                     pyo3_async_runtimes::tokio::run_until_complete(
                         task_locals.event_loop(_py),
@@ -314,7 +314,7 @@ impl Server {
                     )
                     .unwrap();
                 } else {
-                    Python::with_gil(|py| function.handler.call0(py))?;
+                    Python::attach(|py| function.handler.call0(py))?;
                 }
             }
 
@@ -499,7 +499,7 @@ impl Server {
 
         endpoint_prefixed_with_method.push_str(route);
 
-        Python::with_gil(|py| {
+        Python::attach(|py| {
             self.middleware_router
                 .add_route(
                     py,
@@ -605,7 +605,7 @@ pub(crate) async fn dispatch_request(
     // (which run via `ctx.run(...)`): without a fresh context, a `ContextVar`
     // written inside a handler would persist in the worker thread's current
     // context and leak into the next request on that thread.
-    let request_context: Py<PyAny> = match Python::with_gil(crate::asyncio::new_context) {
+    let request_context: Py<PyAny> = match Python::attach(crate::asyncio::new_context) {
         Ok(ctx) => ctx,
         Err(e) => {
             error!("Failed to create request contextvars context: {}", e);
@@ -737,7 +737,7 @@ pub(crate) async fn dispatch_request(
 }
 
 fn get_traceback(error: &PyErr) -> String {
-    Python::with_gil(|py| -> String {
+    Python::attach(|py| -> String {
         if let Some(traceback) = error.traceback(py) {
             let msg = match traceback.format() {
                 Ok(msg) => format!("\n{msg} {error}"),

@@ -359,7 +359,7 @@ async fn handle_request(
     // The QUIC runtime uses different Tokio workers from Robyn's TCP server.
     // Carry the Python asyncio loop and context explicitly into each HTTP/3
     // request so sync/async handlers and ContextVars behave identically.
-    let locals = Python::with_gil(|py| task_locals.clone_ref(py));
+    let locals = Python::attach(|py| task_locals.clone_ref(py));
     let response = pyo3_async_runtimes::tokio::scope_local(
         locals,
         dispatch_request(
