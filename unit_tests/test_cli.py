@@ -34,7 +34,7 @@ def test_start_dev_server():
 
 def test_start_app_normally_executes_in_current_process(tmp_path, monkeypatch):
     script = tmp_path / "app.py"
-    script.write_text("value = 42\\n", encoding="utf-8")
+    script.write_text("value = 42\n", encoding="utf-8")
     config = MagicMock()
     config.file_path = str(script)
 

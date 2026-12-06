@@ -360,7 +360,13 @@ async fn handle_request(
 
     let uri = request.uri();
     let scheme = uri.scheme_str().unwrap_or("https").to_owned();
-    let host = uri.authority().map(|authority| authority.as_str()).unwrap_or_default().to_owned();
+    // Servers normally receive :authority in the parsed URI. Retain the Host
+    // header fallback for clients/proxies that normalize it separately.
+    let host = uri
+        .authority()
+        .map(|authority| authority.as_str().to_owned())
+        .or_else(|| headers.get(String::from("host")))
+        .unwrap_or_else(|| remote_address.ip().to_string());
     let path_and_query = uri.path_and_query().map(|value| value.as_str()).unwrap_or("/");
     let (path, query) = path_and_query.split_once('?').unwrap_or((path_and_query, ""));
     let request = Request::from_parts(
