@@ -172,8 +172,7 @@ impl PyFutureAwaitable {
         // asyncio Task suspended forever (a real free-threaded lost wake-up).
         let callbacks = {
             let mut ack = rself.ack.write().unwrap();
-            if rself.state.load(atomic::Ordering::Acquire)
-                != PyFutureAwaitableState::Pending as u8
+            if rself.state.load(atomic::Ordering::Acquire) != PyFutureAwaitableState::Pending as u8
             {
                 drop(ack);
                 pyself.drop_ref(py);
@@ -181,9 +180,10 @@ impl PyFutureAwaitable {
             }
 
             _ = rself.result.set(converted);
-            rself
-                .state
-                .store(PyFutureAwaitableState::Completed as u8, atomic::Ordering::Release);
+            rself.state.store(
+                PyFutureAwaitableState::Completed as u8,
+                atomic::Ordering::Release,
+            );
             std::mem::take(&mut *ack)
         };
 
@@ -260,9 +260,7 @@ impl PyFutureAwaitable {
         kwctx.set_item(pyo3::intern!(py, "context"), callback_context)?;
 
         let mut ack = pyself.ack.write().unwrap();
-        if pyself.state.load(atomic::Ordering::Acquire)
-            == PyFutureAwaitableState::Pending as u8
-        {
+        if pyself.state.load(atomic::Ordering::Acquire) == PyFutureAwaitableState::Pending as u8 {
             ack.push((cb, kwctx.unbind()));
             return Ok(());
         }
@@ -271,10 +269,13 @@ impl PyFutureAwaitable {
         // A completion can race with registration. A completed awaitable must
         // schedule the callback immediately instead of retaining an unwakeable
         // callback in its now-unused list.
-        pyself.event_loop.call_method(
+        let event_loop = pyself.event_loop.clone_ref(py);
+        let future: Py<PyAny> =
+            unsafe { Bound::from_borrowed_ptr(py, pyself.as_ptr()).into_any().unbind() };
+        event_loop.call_method(
             py,
             pyo3::intern!(py, "call_soon_threadsafe"),
-            (cb, pyself),
+            (cb, future),
             Some(&kwctx),
         )?;
         Ok(())
@@ -296,8 +297,7 @@ impl PyFutureAwaitable {
         let py = pyself.py();
         let callbacks = {
             let mut ack = pyself.ack.write().unwrap();
-            if pyself.state.load(atomic::Ordering::Acquire)
-                != PyFutureAwaitableState::Pending as u8
+            if pyself.state.load(atomic::Ordering::Acquire) != PyFutureAwaitableState::Pending as u8
             {
                 return false;
             }
@@ -305,19 +305,23 @@ impl PyFutureAwaitable {
             if let Some(cancel_msg) = msg {
                 _ = pyself.cancel_msg.set(cancel_msg);
             }
-            pyself
-                .state
-                .store(PyFutureAwaitableState::Cancelled as u8, atomic::Ordering::Release);
+            pyself.state.store(
+                PyFutureAwaitableState::Cancelled as u8,
+                atomic::Ordering::Release,
+            );
             std::mem::take(&mut *ack)
         };
 
         pyself.cancel_tx.notify_one();
 
+        let event_loop = pyself.event_loop.clone_ref(py);
+        let future: Py<PyAny> =
+            unsafe { Bound::from_borrowed_ptr(py, pyself.as_ptr()).into_any().unbind() };
         for (callback, context) in callbacks {
-            if let Err(error) = pyself.event_loop.clone_ref(py).call_method(
+            if let Err(error) = event_loop.call_method(
                 py,
                 pyo3::intern!(py, "call_soon_threadsafe"),
-                (callback, pyself),
+                (callback, future.clone_ref(py)),
                 Some(context.bind(py)),
             ) {
                 log::error!("Failed to schedule cancelled Python future callback: {error}");

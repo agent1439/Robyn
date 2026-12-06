@@ -49,10 +49,8 @@ use crate::{
 const ALPN_H3: &[u8] = b"h3";
 const MAX_HTTP3_HEADER_LIST_SIZE: u64 = 64 * 1024;
 const MAX_INITIAL_HTTP3_BODY_CAPACITY: usize = 64 * 1024;
-const HTTP3_REQUEST_HEADER_TIMEOUT: std::time::Duration =
-    std::time::Duration::from_secs(30);
-const HTTP3_REQUEST_BODY_IDLE_TIMEOUT: std::time::Duration =
-    std::time::Duration::from_secs(30);
+const HTTP3_REQUEST_HEADER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+const HTTP3_REQUEST_BODY_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 const HTTP3_REQUEST_BODY_TOTAL_TIMEOUT: std::time::Duration =
     std::time::Duration::from_secs(120);
 const HTTP3_CONNECTION_QUEUE_CAPACITY: usize = 32;
@@ -1608,7 +1606,11 @@ fn response_to_http3(status: u16, headers: &Headers, cookies: &Cookies) -> http:
     let mut connection_tokens = HashSet::new();
     if let Some(values) = headers.headers.get("connection") {
         for value in values.iter() {
-            for token in value.split(',').map(str::trim).filter(|token| !token.is_empty()) {
+            for token in value
+                .split(',')
+                .map(str::trim)
+                .filter(|token| !token.is_empty())
+            {
                 if http::header::HeaderName::from_bytes(token.as_bytes()).is_ok() {
                     connection_tokens.insert(token.to_ascii_lowercase());
                 }
@@ -1670,7 +1672,10 @@ fn next_python_chunk(
         } else if let Ok(text) = output.extract::<String>() {
             Ok(Some((text.into_bytes(), generator)))
         } else {
-            Err("HTTP/3 streaming response generator yielded a value other than str or bytes".to_owned())
+            Err(
+                "HTTP/3 streaming response generator yielded a value other than str or bytes"
+                    .to_owned(),
+            )
         }
     })
 }
@@ -1826,9 +1831,15 @@ mod tests {
     #[test]
     fn response_encoder_drops_te_and_connection_nominated_headers() {
         let mut headers = Headers::new(None);
-        headers.set("connection".to_owned(), "x-hop, content-language".to_owned());
+        headers.set(
+            "connection".to_owned(),
+            "x-hop, content-language".to_owned(),
+        );
         headers.set("x-hop".to_owned(), "must-not-be-forwarded".to_owned());
-        headers.set("content-language".to_owned(), "must-not-be-forwarded".to_owned());
+        headers.set(
+            "content-language".to_owned(),
+            "must-not-be-forwarded".to_owned(),
+        );
         headers.set("te".to_owned(), "trailers".to_owned());
         headers.set("x-end-to-end".to_owned(), "kept".to_owned());
 
@@ -1838,10 +1849,7 @@ mod tests {
         assert!(response.headers().get("x-hop").is_none());
         assert!(response.headers().get("content-language").is_none());
         assert!(response.headers().get("te").is_none());
-        assert_eq!(
-            response.headers().get("x-end-to-end").unwrap(),
-            "kept"
-        );
+        assert_eq!(response.headers().get("x-end-to-end").unwrap(), "kept");
     }
 
     #[test]
@@ -1875,7 +1883,12 @@ mod tests {
             .filter(|(name, _)| {
                 !matches!(
                     name.as_str(),
-                    "connection" | "keep-alive" | "proxy-connection" | "transfer-encoding" | "upgrade" | "te"
+                    "connection"
+                        | "keep-alive"
+                        | "proxy-connection"
+                        | "transfer-encoding"
+                        | "upgrade"
+                        | "te"
                 ) && !connection_tokens.contains(name.as_str())
             })
             .map(|(name, _)| name.as_str())

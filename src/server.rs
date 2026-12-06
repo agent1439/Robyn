@@ -126,7 +126,8 @@ impl Server {
         let startup_handler = self.startup_handler.clone();
         let shutdown_handler = self.shutdown_handler.clone();
 
-        let excluded_response_headers_paths = Arc::new(self.excluded_response_headers_paths.clone());
+        let excluded_response_headers_paths =
+            Arc::new(self.excluded_response_headers_paths.clone());
         let http3_config = self.http3_config.clone();
 
         let _ = TASK_LOCALS.get_or_try_init(|| {
@@ -300,7 +301,7 @@ impl Server {
                                   global_request_headers: web::Data<Arc<Headers>>,
                                   global_response_headers: web::Data<Arc<Headers>>,
                                   response_headers_exclude_paths: web::Data<
-                                Option<Vec<String>>,
+                                Arc<Option<Vec<String>>>,
                             >,
                                   req: HttpRequest| async move {
                                 // Fast path: const routes bypass request parsing, Python, and middleware

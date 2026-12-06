@@ -70,11 +70,7 @@ impl CachedResponse {
                 // header sets. The Connection field itself is never emitted.
                 !matches!(
                     name.as_str(),
-                    "keep-alive"
-                        | "proxy-connection"
-                        | "transfer-encoding"
-                        | "upgrade"
-                        | "te"
+                    "keep-alive" | "proxy-connection" | "transfer-encoding" | "upgrade" | "te"
                 )
             })
             .filter_map(|(name, value)| {
