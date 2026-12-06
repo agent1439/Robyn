@@ -31,6 +31,8 @@ pub struct Request {
     // the before_request / handler / after_request phases, so in-handler mutations
     // are visible when the cookie is written back. Set by configure_sessions().
     pub session: Option<Py<PyAny>>,
+    // Present only on an accepted HTTP/3 WebTransport CONNECT request.
+    pub webtransport: Option<Py<PyAny>>,
 }
 
 impl<'py> IntoPyObject<'py> for Request {
@@ -86,6 +88,7 @@ impl<'py> IntoPyObject<'py> for Request {
             form_data,
             files,
             session: self.session,
+            webtransport: self.webtransport,
         };
         Ok(Py::new(py, request)?.into_bound(py).into_any())
     }
@@ -172,6 +175,7 @@ impl Request {
             form_data,
             files,
             session: None,
+            webtransport: None,
         }
     }
 
@@ -247,12 +251,14 @@ pub struct PyRequest {
     pub files: Py<PyDict>,
     #[pyo3(get, set)]
     pub session: Option<Py<PyAny>>,
+    #[pyo3(get)]
+    pub webtransport: Option<Py<PyAny>>,
 }
 
 #[pymethods]
 impl PyRequest {
     #[new]
-    #[pyo3(signature = (query_params, headers, path_params, body, method, url, form_data, files, identity, ip_addr, session=None))]
+    #[pyo3(signature = (query_params, headers, path_params, body, method, url, form_data, files, identity, ip_addr, session=None, webtransport=None))]
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         query_params: QueryParams,
@@ -266,6 +272,7 @@ impl PyRequest {
         identity: Option<Identity>,
         ip_addr: Option<String>,
         session: Option<Py<PyAny>>,
+        webtransport: Option<Py<PyAny>>,
     ) -> Self {
         Self {
             query_params,
@@ -279,6 +286,7 @@ impl PyRequest {
             files,
             ip_addr,
             session,
+            webtransport,
         }
     }
 
