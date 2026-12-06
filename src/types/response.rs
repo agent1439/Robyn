@@ -132,7 +132,7 @@ fn create_python_stream(
                     Ok(value) => {
                         // Accept both `bytes` (used as-is) and `str` (UTF-8 encoded)
                         // chunks, so binary streaming works too (#1236).
-                        if let Ok(py_bytes) = value.downcast::<PyBytes>() {
+                        if let Ok(py_bytes) = value.cast::<PyBytes>() {
                             Some((py_bytes.as_bytes().to_vec(), generator))
                         } else if let Ok(s) = value.extract::<String>() {
                             Some((s.into_bytes(), generator))
@@ -296,7 +296,7 @@ impl PyStreamingResponse {
         let media_type = media_type.unwrap_or_else(|| "text/event-stream".to_string());
 
         let headers_output: Py<Headers> = if let Some(headers) = headers {
-            if let Ok(headers_dict) = headers.downcast::<PyDict>() {
+            if let Ok(headers_dict) = headers.cast::<PyDict>() {
                 let headers = Headers::new(Some(headers_dict));
                 Py::new(py, headers)?
             } else if let Ok(headers) = headers.extract::<Py<Headers>>() {
@@ -364,7 +364,7 @@ impl PyResponse {
         check_body_type(py, &description)?;
 
         let headers_output: Py<Headers> = if let Some(headers) = headers {
-            if let Ok(headers_dict) = headers.downcast::<PyDict>() {
+            if let Ok(headers_dict) = headers.cast::<PyDict>() {
                 // Here you'd have logic to create a Headers instance from a PyDict
                 // For simplicity, let's assume you have a method `from_dict` on Headers for this
                 let headers = Headers::new(Some(headers_dict)); // Hypothetical method

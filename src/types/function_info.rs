@@ -24,7 +24,7 @@ impl MiddlewareType {
     }
 }
 
-#[pyclass]
+#[pyclass(from_py_object)]
 #[derive(Debug)]
 pub struct FunctionInfo {
     #[pyo3(get, set)]
