@@ -8,6 +8,10 @@ on:
       - "src/**"
       - "benchmark_http3.sh"
       - "benchmarks/http3_benchmark_app.py"
+      - "benchmarks/http3_multiplexing_app.py"
+      - "benchmarks/http3_multiplexing_client.py"
+      - "benchmark_http3_multiplexing.sh"
+      - "integration_tests/**"
       - "Cargo.toml"
       - "Cargo.lock"
       - ".github/workflows/http3-benchmark.yml"
@@ -55,6 +59,7 @@ jobs:
           python -m pip install "maturin>=1.15.0,<2.0"
           python -m pip install -e .
           maturin develop --release
+          python -m pip install "aioquic>=1.9,<2.0" pytest
           python -c "import robyn; import robyn.robyn; print('Robyn', robyn.__version__)"
           echo "$GITHUB_WORKSPACE/.venv/bin" >> "$GITHUB_PATH"
 
@@ -76,6 +81,19 @@ jobs:
             echo
           } | tee http3-benchmark.txt
           ./benchmark_http3.sh 2>&1 | tee -a http3-benchmark.txt
+
+      - name: Stress ten concurrent HTTP/3 and WebTransport clients
+        env:
+          ROBYN_HTTP3_CLIENTS: "10"
+        run: python -m pytest -q integration_tests/test_http3.py 2>&1 | tee -a http3-benchmark.txt
+
+      - name: Benchmark ten-client HTTP/3 message fan-out
+        env:
+          CLIENTS: "10"
+          MESSAGES: "12"
+          PAYLOAD_BYTES: "256"
+          WORKERS: "4"
+        run: ./benchmark_http3_multiplexing.sh 2>&1 | tee -a http3-benchmark.txt
 
       - name: Upload benchmark results
         if: always()

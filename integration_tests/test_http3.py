@@ -354,15 +354,18 @@ async def _exercise_http3(port: int):
             results = await asyncio.gather(*requests)
             return results[:7], results[7:-1], results[-1]
 
-    # Two independent QUIC connections exercise connection distribution.
-    # The first also carries two concurrent CPU-bound synchronous requests,
-    # proving stream multiplexing reaches distinct Python worker threads.
-    first, second = await asyncio.gather(
+    # Ten independent QUIC connections exercise connection distribution and
+    # keep ten WebTransport sessions active while each connection multiplexes
+    # regular request streams. One connection also checks true sync-handler
+    # parallelism using two streams that must pass the same Python barrier.
+    client_count = max(2, int(os.environ.get("ROBYN_HTTP3_CLIENTS", "10")))
+    connections = await asyncio.gather(
         exercise_connection("connection-a"),
-        exercise_connection(None),
+        *(exercise_connection(None) for _ in range(client_count - 1)),
     )
 
-    for responses, expected_group in ((first, "connection-a"), (second, None)):
+    for index, responses in enumerate(connections):
+        expected_group = "connection-a" if index == 0 else None
         base_responses, parallel_responses, webtransport_result = responses
         sync_status, sync_body = base_responses[0]
         async_status, async_body = base_responses[1]
