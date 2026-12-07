@@ -162,6 +162,38 @@ Tune the workload with environment variables:
 
 Keep the hardware, interpreter build, request count, concurrency, and worker settings identical between runs. Repeat both protocols in alternating order and compare CPU utilization, memory, throughput, and latency percentiles.
 
+### Ten-client HTTP/3 multiplexing stress test
+
+The repository includes a synchronized chat-style HTTP/3 workload. It keeps one QUIC connection open per client (10 by default), sends concurrent HTTP/3 POST requests on independent streams, waits for all clients to publish, then verifies that every client received every other client's message before the next round starts. Barriers make delivery checks deterministic across fast and slow clients.
+
+Run after building Robyn and installing \`aioquic\`:
+
+\`\`\`bash
+maturin develop --release
+python -m pip install "aioquic>=1.9,<2"
+bash benchmark_http3_multiplexing.sh
+\`\`\`
+
+Defaults are 10 clients, 5 rounds, 12 messages per client per round, 256-byte payloads, and up to 8 simultaneous publish streams per client. This produces 600 HTTP/3 publish streams and verifies 5,400 recipient deliveries over 10 persistent QUIC connections. The report includes publish/inbox latency percentiles, throughput, queue high-water marks, and final pending-message counts. Override \`CLIENTS\`, \`ROUNDS\`, \`MESSAGES\`, \`PAYLOAD_BYTES\`, \`IN_FLIGHT_PER_CLIENT\`, and \`WORKERS\` to change the load.
+
+This measures the full application path (Python JSON handling, shared-state fan-out, and HTTP/3 stream scheduling), not just raw QUIC throughput. The separate integration test exercises WebTransport bidirectional/unidirectional streams and QUIC datagrams.
+
+### Persistent WebTransport broadcast stress test
+
+For realtime applications, the repository also includes a full-duplex WebTransport workload. Ten clients (by default) keep one QUIC connection and one WebTransport session open each. Every client opens multiple bidirectional streams, publishes messages, and receives server-pushed broadcasts on the corresponding stream. Sessions remain open across multiple rounds. The client verifies every expected message, payload, sender, channel, and per-sender ordering. No polling is used for message delivery; a small HTTP/3 readiness request only synchronizes the start.
+
+Run after building Robyn and installing \`aioquic\`:
+
+\`\`\`bash
+maturin develop --release
+python -m pip install "aioquic>=1.9,<2"
+bash benchmark_webtransport_broadcast.sh
+\`\`\`
+
+Defaults are 10 clients, 2 bidirectional streams per client, 5 rounds, 12 messages per client per round, and 256-byte payloads. This creates 10 persistent QUIC connections, 10 WebTransport sessions, and 20 bidirectional streams, while verifying 5,400 server-pushed fan-out deliveries. The report includes round-delivery latency, message throughput, active-stream counts, and server-side delivery counters.
+
+Tune the workload with \`CLIENTS\`, \`STREAMS\`, \`ROUNDS\`, \`MESSAGES\`, \`PAYLOAD_BYTES\`, \`WORKERS\`, and \`PORT\`. For server CPU and memory measurements, run the load generator on a separate machine and bind the app to a reachable interface; the local script is primarily a functional and relative-throughput test.
+
 ### 🏃 Run your code
 
 Simply run the app.py file you created. You will then have access to a server on the `localhost:8080`, that you can request from an other program. Robyn provides several options to customize your web server.

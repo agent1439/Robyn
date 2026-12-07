@@ -111,7 +111,16 @@ async def run_client(
     clients: int,
     messages_per_client: int,
     payload_bytes: int,
+    rounds: int,
+    in_flight_per_client: int,
     timeout: float,
+    connected_event: asyncio.Event,
+    connected_count: list[int],
+    workload_started_at: list[float | None],
+    publish_barriers: list[asyncio.Event],
+    publish_counts: list[int],
+    drain_barriers: list[asyncio.Event],
+    drain_counts: list[int],
 ) -> dict[str, Any]:
     configuration = QuicConfiguration(is_client=True, alpn_protocols=H3_ALPN)
     configuration.max_datagram_frame_size = 65536
@@ -123,98 +132,194 @@ async def run_client(
         configuration=configuration,
         create_protocol=Http3LoadProtocol,
     ) as client:
+        # Start the timed section only after every client has established its
+        # own long-lived QUIC connection. This excludes connection setup from
+        # the request/dispatch throughput measurement.
+        connected_count[0] += 1
+        if connected_count[0] == clients:
+            workload_started_at[0] = time.perf_counter()
+            connected_event.set()
+        await asyncio.wait_for(connected_event.wait(), timeout=timeout)
 
-        async def publish(message_index: int) -> tuple[float, dict[str, Any]]:
-            message_id = f"{client_id}:{message_index}"
-            payload = (
-                f"client={client_id};message={message_index};"
-                + ("x" * payload_bytes)
+        publish_limiter = asyncio.Semaphore(in_flight_per_client)
+        publish_latencies: list[float] = []
+        inbox_latencies: list[float] = []
+
+        for round_index in range(rounds):
+            async def publish(message_index: int) -> float:
+                message_id = f"{round_index}:{client_id}:{message_index}"
+                request_body = json.dumps(
+                    {
+                        "client_id": str(client_id),
+                        "round": round_index,
+                        "message_id": message_id,
+                        "payload": "x" * payload_bytes,
+                    },
+                    separators=(",", ":"),
+                ).encode("utf-8")
+
+                async with publish_limiter:
+                    started = time.perf_counter()
+                    status, body = await client.request(
+                        host,
+                        port,
+                        "/mesh/publish",
+                        method="POST",
+                        body=request_body,
+                        timeout=timeout,
+                    )
+                    elapsed = time.perf_counter() - started
+
+                if status != 200:
+                    raise RuntimeError(
+                        f"client {client_id} round {round_index} publish "
+                        f"{message_id} returned HTTP {status}: {body!r}"
+                    )
+                result = decode_json(body, f"client {client_id} publish {message_id}")
+                if result.get("accepted") is not True or result.get("recipients") != clients - 1:
+                    raise RuntimeError(
+                        f"client {client_id} round {round_index} publish "
+                        f"acknowledgement mismatch: {result}"
+                    )
+                return elapsed
+
+            # These requests share one QUIC connection. Each POST uses a
+            # distinct HTTP/3 request stream; the semaphore bounds per-client
+            # in-flight work without serializing the whole connection.
+            round_publish_latencies = await asyncio.gather(
+                *(publish(index) for index in range(messages_per_client))
             )
-            request_body = json.dumps(
-                {
-                    "client_id": str(client_id),
-                    "message_id": message_id,
-                    "payload": payload,
-                },
-                separators=(",", ":"),
-            ).encode("utf-8")
+            publish_latencies.extend(round_publish_latencies)
+
+            # Barrier 1: every participant must finish publishing before any
+            # participant drains its inbox. Without it, fast clients can read
+            # before slower clients have published, making the test flaky.
+            publish_counts[round_index] += 1
+            if publish_counts[round_index] == clients:
+                publish_barriers[round_index].set()
+            await asyncio.wait_for(publish_barriers[round_index].wait(), timeout=timeout)
+
             started = time.perf_counter()
             status, body = await client.request(
                 host,
                 port,
-                "/mesh/publish",
-                method="POST",
-                body=request_body,
+                f"/mesh/inbox?{urlencode({'client_id': str(client_id)})}",
                 timeout=timeout,
             )
-            elapsed = time.perf_counter() - started
+            inbox_latencies.append(time.perf_counter() - started)
             if status != 200:
                 raise RuntimeError(
-                    f"client {client_id} publish {message_id} returned HTTP {status}: {body!r}"
+                    f"client {client_id} round {round_index} inbox "
+                    f"returned HTTP {status}: {body!r}"
                 )
-            result = decode_json(body, f"client {client_id} publish {message_id}")
-            if result.get("accepted") is not True or result.get("recipients") != clients - 1:
-                raise RuntimeError(f"client {client_id} publish acknowledgement mismatch: {result}")
-            return elapsed, result
 
-        # All message POSTs from this client share one QUIC connection but
-        # use independent HTTP/3 request streams.
-        publish_results = await asyncio.gather(
-            *(publish(index) for index in range(messages_per_client))
-        )
+            result = decode_json(body, f"client {client_id} round {round_index} inbox")
+            messages = result.get("messages")
+            if not isinstance(messages, list):
+                raise RuntimeError(
+                    f"client {client_id} round {round_index} inbox did not return a message list"
+                )
 
-        started = time.perf_counter()
-        status, body = await client.request(
-            host,
-            port,
-            f"/mesh/inbox?{urlencode({'client_id': str(client_id)})}",
-            timeout=timeout,
-        )
-        inbox_latency = time.perf_counter() - started
-        if status != 200:
-            raise RuntimeError(f"client {client_id} inbox returned HTTP {status}: {body!r}")
-        result = decode_json(body, f"client {client_id} inbox")
-        messages = result.get("messages")
-        if not isinstance(messages, list):
-            raise RuntimeError(f"client {client_id} inbox did not return a message list")
+            expected_payloads = {
+                f"{round_index}:{sender}:{message_index}": "x" * payload_bytes
+                for sender in range(clients)
+                if sender != client_id
+                for message_index in range(messages_per_client)
+            }
+            received_ids = [str(message.get("message_id")) for message in messages]
+            if len(received_ids) != len(expected_payloads):
+                raise RuntimeError(
+                    f"client {client_id} round {round_index} received "
+                    f"{len(received_ids)} messages; expected {len(expected_payloads)}"
+                )
+            if len(received_ids) != len(set(received_ids)):
+                raise RuntimeError(
+                    f"client {client_id} round {round_index} received duplicate messages"
+                )
+            if set(received_ids) != set(expected_payloads):
+                missing = sorted(set(expected_payloads) - set(received_ids))[:5]
+                unexpected = sorted(set(received_ids) - set(expected_payloads))[:5]
+                raise RuntimeError(
+                    f"client {client_id} round {round_index} inbox mismatch; "
+                    f"missing={missing}, unexpected={unexpected}"
+                )
 
-        expected_payloads = {
-            f"{sender}:{message_index}": (
-                f"client={sender};message={message_index};" + ("x" * payload_bytes)
-            )
-            for sender in range(clients)
-            if sender != client_id
-            for message_index in range(messages_per_client)
-        }
-        received_ids = [str(message.get("message_id")) for message in messages]
-        if len(received_ids) != len(expected_payloads):
-            raise RuntimeError(
-                f"client {client_id} received {len(received_ids)} messages; expected {len(expected_payloads)}"
-            )
-        if set(received_ids) != set(expected_payloads):
-            missing = sorted(set(expected_payloads) - set(received_ids))[:5]
-            unexpected = sorted(set(received_ids) - set(expected_payloads))[:5]
-            raise RuntimeError(
-                f"client {client_id} inbox mismatch; missing={missing}, unexpected={unexpected}"
-            )
-        if len(received_ids) != len(set(received_ids)):
-            raise RuntimeError(f"client {client_id} received duplicate messages")
-        for message in messages:
-            message_id = str(message.get("message_id"))
-            if message.get("payload") != expected_payloads[message_id]:
-                raise RuntimeError(f"client {client_id} received corrupted payload for {message_id}")
+            sequences = [int(message.get("sequence", -1)) for message in messages]
+            if any(sequence < 1 for sequence in sequences) or sequences != sorted(sequences):
+                raise RuntimeError(
+                    f"client {client_id} round {round_index} received out-of-order "
+                    f"broadcast sequence numbers: {sequences[:10]}"
+                )
+
+            for message in messages:
+                message_id = str(message.get("message_id"))
+                if message.get("round") != round_index:
+                    raise RuntimeError(
+                        f"client {client_id} round {round_index} received a message "
+                        f"from round {message.get('round')}"
+                    )
+                if message.get("payload") != expected_payloads[message_id]:
+                    raise RuntimeError(
+                        f"client {client_id} received corrupted payload for {message_id}"
+                    )
+
+            # Barrier 2 prevents a fast client from publishing round N+1 while
+            # another client is still draining round N. The inbox therefore
+            # represents one complete, unambiguous exchange in every round.
+            drain_counts[round_index] += 1
+            if drain_counts[round_index] == clients:
+                drain_barriers[round_index].set()
+            await asyncio.wait_for(drain_barriers[round_index].wait(), timeout=timeout)
+
+        server_stats = None
+        if client_id == 0:
+            status, body = await client.request(host, port, "/mesh/stats", timeout=timeout)
+            if status != 200:
+                raise RuntimeError(f"server stats returned HTTP {status}: {body!r}")
+            server_stats = decode_json(body, "server stats")
+
+            expected_published = clients * rounds * messages_per_client
+            expected_deliveries = expected_published * (clients - 1)
+            expected_payload_bytes = expected_published * payload_bytes
+            if server_stats.get("published") != expected_published:
+                raise RuntimeError(
+                    f"server counted {server_stats.get('published')} publishes; "
+                    f"expected {expected_published}"
+                )
+            if server_stats.get("deliveries") != expected_deliveries:
+                raise RuntimeError(
+                    f"server counted {server_stats.get('deliveries')} deliveries; "
+                    f"expected {expected_deliveries}"
+                )
+            if server_stats.get("payload_bytes") != expected_payload_bytes:
+                raise RuntimeError(
+                    f"server counted {server_stats.get('payload_bytes')} payload bytes; "
+                    f"expected {expected_payload_bytes}"
+                )
+            if server_stats.get("pending_total") != 0:
+                raise RuntimeError(
+                    f"server retained {server_stats.get('pending_total')} pending messages"
+                )
 
         return {
             "client_id": client_id,
-            "published": len(publish_results),
-            "received": len(messages),
-            "publish_latencies_s": [elapsed for elapsed, _ in publish_results],
-            "inbox_latency_s": inbox_latency,
+            "published": rounds * messages_per_client,
+            "received": rounds * (clients - 1) * messages_per_client,
+            "publish_latencies_s": publish_latencies,
+            "inbox_latencies_s": inbox_latencies,
+            "server_stats": server_stats,
         }
 
 
 async def run(args: argparse.Namespace) -> dict[str, Any]:
-    started = time.perf_counter()
+    connected_event = asyncio.Event()
+    connected_count = [0]
+    workload_started_at: list[float | None] = [None]
+    publish_barriers = [asyncio.Event() for _ in range(args.rounds)]
+    publish_counts = [0 for _ in range(args.rounds)]
+    drain_barriers = [asyncio.Event() for _ in range(args.rounds)]
+    drain_counts = [0 for _ in range(args.rounds)]
+
     clients = await asyncio.gather(
         *(
             run_client(
@@ -224,29 +329,55 @@ async def run(args: argparse.Namespace) -> dict[str, Any]:
                 clients=args.clients,
                 messages_per_client=args.messages,
                 payload_bytes=args.payload_bytes,
+                rounds=args.rounds,
+                in_flight_per_client=args.in_flight_per_client,
                 timeout=args.timeout,
+                connected_event=connected_event,
+                connected_count=connected_count,
+                workload_started_at=workload_started_at,
+                publish_barriers=publish_barriers,
+                publish_counts=publish_counts,
+                drain_barriers=drain_barriers,
+                drain_counts=drain_counts,
             )
             for client_id in range(args.clients)
         )
     )
-    elapsed = time.perf_counter() - started
+    if workload_started_at[0] is None:
+        raise RuntimeError("no client reached the connected barrier")
+    elapsed = time.perf_counter() - workload_started_at[0]
 
-    latencies = [
+    publish_latencies = [
         latency
         for client in clients
         for latency in client["publish_latencies_s"]
     ]
-    total_published = args.clients * args.messages
+    inbox_latencies = [
+        latency
+        for client in clients
+        for latency in client["inbox_latencies_s"]
+    ]
+    total_published = args.clients * args.rounds * args.messages
     total_deliveries = total_published * (args.clients - 1)
-    total_requests = total_published + args.clients
+    total_requests = total_published + (args.clients * args.rounds) + 1
+    server_stats = next(
+        (client["server_stats"] for client in clients if client["server_stats"] is not None),
+        None,
+    )
+    if server_stats is None:
+        raise RuntimeError("client 0 did not return final server statistics")
+
     return {
         "protocol": "HTTP/3 over QUIC",
         "clients": args.clients,
         "quic_connections": args.clients,
-        "messages_per_client": args.messages,
+        "messages_per_client_per_round": args.messages,
+        "rounds": args.rounds,
         "payload_bytes": args.payload_bytes,
+        "max_in_flight_publish_streams_per_client": args.in_flight_per_client,
         "http3_publish_streams": total_published,
-        "http3_inbox_streams": args.clients,
+        "http3_inbox_streams": args.clients * args.rounds,
+        "http3_stats_streams": 1,
         "total_http3_requests": total_requests,
         "broadcast_deliveries_verified": total_deliveries,
         "elapsed_seconds": elapsed,
@@ -254,10 +385,16 @@ async def run(args: argparse.Namespace) -> dict[str, Any]:
         "messages_published_per_second": total_published / elapsed if elapsed else 0.0,
         "deliveries_per_second": total_deliveries / elapsed if elapsed else 0.0,
         "publish_latency_ms": {
-            "p50": percentile(latencies, 0.50) * 1000,
-            "p95": percentile(latencies, 0.95) * 1000,
-            "max": max(latencies, default=0.0) * 1000,
+            "p50": percentile(publish_latencies, 0.50) * 1000,
+            "p95": percentile(publish_latencies, 0.95) * 1000,
+            "max": max(publish_latencies, default=0.0) * 1000,
         },
+        "inbox_latency_ms": {
+            "p50": percentile(inbox_latencies, 0.50) * 1000,
+            "p95": percentile(inbox_latencies, 0.95) * 1000,
+            "max": max(inbox_latencies, default=0.0) * 1000,
+        },
+        "server_stats": server_stats,
         "clients_verified": len(clients),
     }
 
@@ -267,12 +404,34 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=18443)
     parser.add_argument("--clients", type=int, default=10)
-    parser.add_argument("--messages", type=int, default=12, help="messages per client")
-    parser.add_argument("--payload-bytes", type=int, default=256)
+    parser.add_argument("--messages", type=int, default=12, help="messages per client per round")
+    parser.add_argument("--rounds", type=int, default=5, help="synchronized chat rounds")
+    parser.add_argument(
+        "--payload-bytes",
+        type=int,
+        default=256,
+        help="exact application payload size per message",
+    )
+    parser.add_argument(
+        "--in-flight-per-client",
+        type=int,
+        default=8,
+        help="maximum simultaneous HTTP/3 publish streams per client",
+    )
     parser.add_argument("--timeout", type=float, default=20.0)
     args = parser.parse_args()
-    if args.clients < 2 or args.messages < 1 or args.payload_bytes < 0:
-        parser.error("clients must be >= 2, messages must be >= 1, payload-bytes must be >= 0")
+    if (
+        args.clients < 2
+        or args.messages < 1
+        or args.rounds < 1
+        or args.payload_bytes < 0
+        or args.in_flight_per_client < 1
+        or args.timeout <= 0
+    ):
+        parser.error(
+            "clients must be >= 2; messages, rounds, in-flight-per-client and "
+            "timeout must be positive; payload-bytes must be >= 0"
+        )
     return args
 
 

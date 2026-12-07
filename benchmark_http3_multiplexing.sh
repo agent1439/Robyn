@@ -4,7 +4,9 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CLIENTS="${CLIENTS:-10}"
 MESSAGES="${MESSAGES:-12}"
+ROUNDS="${ROUNDS:-5}"
 PAYLOAD_BYTES="${PAYLOAD_BYTES:-256}"
+IN_FLIGHT_PER_CLIENT="${IN_FLIGHT_PER_CLIENT:-8}"
 WORKERS="${WORKERS:-4}"
 PORT="${PORT:-18443}"
 
@@ -54,8 +56,8 @@ export ROBYN_STRESS_WORKERS="$WORKERS"
 export ROBYN_STRESS_CERTFILE="$CERTFILE"
 export ROBYN_STRESS_KEYFILE="$KEYFILE"
 
-printf 'Robyn HTTP/3 multiplexing stress: %s clients, %s messages/client, %s-byte payloads, %s workers\n' \
-    "$CLIENTS" "$MESSAGES" "$PAYLOAD_BYTES" "$WORKERS"
+printf 'Robyn HTTP/3 chat stress: %s persistent clients, %s rounds, %s messages/client/round, %s-byte payloads, %s in-flight streams/client, %s workers\n' \
+    "$CLIENTS" "$ROUNDS" "$MESSAGES" "$PAYLOAD_BYTES" "$IN_FLIGHT_PER_CLIENT" "$WORKERS"
 python3 "$ROOT/benchmarks/http3_multiplexing_app.py" --workers "$WORKERS" >"$SERVER_LOG" 2>&1 &
 SERVER_PID=$!
 
@@ -87,7 +89,9 @@ if ! python3 "$ROOT/benchmarks/http3_multiplexing_client.py" \
     --port "$PORT" \
     --clients "$CLIENTS" \
     --messages "$MESSAGES" \
-    --payload-bytes "$PAYLOAD_BYTES"; then
+    --rounds "$ROUNDS" \
+    --payload-bytes "$PAYLOAD_BYTES" \
+    --in-flight-per-client "$IN_FLIGHT_PER_CLIENT"; then
     echo "Robyn server log:" >&2
     tail -n 100 "$SERVER_LOG" >&2 || true
     exit 1

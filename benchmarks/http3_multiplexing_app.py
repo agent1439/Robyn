@@ -34,6 +34,8 @@ class BroadcastHub:
         self._published = 0
         self._deliveries = 0
         self._payload_bytes = 0
+        self._high_water_by_client = {client_id: 0 for client_id in self._client_ids}
+        self._peak_pending_total = 0
 
     def publish(self, message: dict[str, Any]) -> dict[str, Any]:
         sender = str(message["client_id"])
@@ -41,12 +43,14 @@ class BroadcastHub:
             raise ValueError(f"unknown client_id: {sender}")
 
         message_id = str(message["message_id"])
+        round_number = int(message["round"])
         payload = str(message["payload"])
         with self._lock:
             self._sequence += 1
             sequence = self._sequence
             event = {
                 "sequence": sequence,
+                "round": round_number,
                 "sender": sender,
                 "message_id": message_id,
                 "payload": payload,
@@ -55,10 +59,15 @@ class BroadcastHub:
             for client_id, inbox in self._inboxes.items():
                 if client_id != sender:
                     inbox.append(event)
+                    self._high_water_by_client[client_id] = max(
+                        self._high_water_by_client[client_id], len(inbox)
+                    )
                     recipients += 1
             self._published += 1
             self._deliveries += recipients
             self._payload_bytes += len(payload.encode("utf-8"))
+            pending_total = sum(len(inbox) for inbox in self._inboxes.values())
+            self._peak_pending_total = max(self._peak_pending_total, pending_total)
 
         return {"accepted": True, "sequence": sequence, "recipients": recipients}
 
@@ -77,10 +86,13 @@ class BroadcastHub:
                 "published": self._published,
                 "deliveries": self._deliveries,
                 "payload_bytes": self._payload_bytes,
+                "pending_total": sum(len(inbox) for inbox in self._inboxes.values()),
+                "peak_pending_total": self._peak_pending_total,
                 "pending_by_client": {
                     client_id: len(inbox)
                     for client_id, inbox in self._inboxes.items()
                 },
+                "high_water_by_client": dict(self._high_water_by_client),
             }
 
 
