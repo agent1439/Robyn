@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-ROOT="$(cd "$(dirname "\${BASH_SOURCE[0]}")" && pwd)"
-CLIENTS="\${CLIENTS:-10}"
-STREAMS="\${STREAMS:-2}"
-ROUNDS="\${ROUNDS:-5}"
-MESSAGES="\${MESSAGES:-12}"
-PAYLOAD_BYTES="\${PAYLOAD_BYTES:-256}"
-WORKERS="\${WORKERS:-4}"
-PORT="\${PORT:-18444}"
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+CLIENTS="${CLIENTS:-10}"
+STREAMS="${STREAMS:-2}"
+ROUNDS="${ROUNDS:-5}"
+MESSAGES="${MESSAGES:-12}"
+PAYLOAD_BYTES="${PAYLOAD_BYTES:-256}"
+WORKERS="${WORKERS:-4}"
+PORT="${PORT:-18444}"
 
 for executable in python3 openssl; do
     if ! command -v "$executable" >/dev/null 2>&1; then

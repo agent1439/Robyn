@@ -166,6 +166,8 @@ async def _serve_stream(stream: WebTransportStream) -> None:
                 buffer = bytearray(remainder)
                 if not line:
                     continue
+                if len(line) > MAX_FRAME_BYTES:
+                    raise ValueError("incoming WebTransport frame exceeds the configured limit")
                 message = json.loads(line)
 
                 if not registered:
